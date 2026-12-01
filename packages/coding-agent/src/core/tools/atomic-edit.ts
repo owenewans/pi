@@ -1,6 +1,6 @@
 // publishes editor replacements without losing concurrent in-process or external file changes.
 import { randomUUID } from "node:crypto";
-import { readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { withFileMutationQueue } from "./file-mutation-queue.ts";
 
 /** Replace an existing file only while its full bytes still match the read version. */
@@ -17,7 +17,9 @@ export function replaceFileContents(
 		if (!(await readFile(target)).equals(expected)) throw new Error("File changed since it was read; read it again");
 		const temporary = `${target}.${randomUUID()}.tmp`;
 		try {
-			await writeFile(temporary, replacement, { mode: metadata.mode & 0o777, flag: "wx" });
+			const mode = metadata.mode & 0o777;
+			await writeFile(temporary, replacement, { mode, flag: "wx" });
+			await chmod(temporary, mode);
 			signal?.throwIfAborted();
 			if (!(await readFile(target)).equals(expected)) throw new Error("File changed during edit; read it again");
 			await rename(temporary, target);

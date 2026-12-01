@@ -56,17 +56,17 @@ describe("code extension", () => {
 			.definition.execute("fixture", { path }, undefined, undefined, ctx);
 		const content = read.content[0];
 		if (content.type !== "text") throw new Error("expected text");
-		const parsed = JSON.parse(content.text) as { content: string };
+		const parsed = JSON.parse(content.text) as { content: string; version: string };
 		const anchor = parsed.content.split("|")[0];
-		await extension.tools
-			.get("hashline_edit")!
-			.definition.execute(
-				"fixture",
-				{ path, edits: [{ op: "replace", start: anchor, lines: ["after"] }] },
-				undefined,
-				undefined,
-				ctx,
-			);
+		const edit = extension.tools.get("hashline_edit")!.definition;
+		expect(edit.parameters).toMatchObject({ required: expect.arrayContaining(["version"]) });
+		await edit.execute(
+			"fixture",
+			{ path, version: parsed.version, edits: [{ op: "replace", start: anchor, lines: ["after"] }] },
+			undefined,
+			undefined,
+			ctx,
+		);
 		expect(readFileSync(path, "utf8")).toBe("after\n");
 	});
 	it.each(["write", "edit", "hashline_edit"])(

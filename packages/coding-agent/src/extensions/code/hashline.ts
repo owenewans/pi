@@ -26,7 +26,7 @@ export async function readHashlines(path: string, cwd: string, offset = 1, limit
 	if (Buffer.byteLength(content) > 256 * 1024) throw new Error("Hashline range exceeds 256 KiB; read fewer lines");
 	return {
 		path: fullPath,
-		version: createHash("sha256").update(bytes).digest("hex"),
+		version: fileVersion(bytes),
 		content,
 		totalLines: lines.length,
 		...(start + limit < lines.length ? { nextLine: start + limit + 1 } : {}),
@@ -36,6 +36,7 @@ export async function readHashlines(path: string, cwd: string, offset = 1, limit
 /** Apply only operations anchored to the current file, rejecting overlapping or stale edits. */
 export async function editHashlines(
 	path: string,
+	version: string,
 	edits: HashlineEdit[],
 	cwd: string,
 	signal?: AbortSignal,
@@ -43,6 +44,7 @@ export async function editHashlines(
 	const fullPath = resolve(cwd, path);
 	const bytes = await readFile(fullPath);
 	const { lines, newline, trailing } = decodeLines(bytes);
+	if (fileVersion(bytes) !== version) throw new Error("Stale hashline version; read the file again");
 	const changes: { start: number; end: number; lines: string[] }[] = [];
 	const anchor = (value: string): number => {
 		const match = /^(\d+):([a-f0-9]{8})$/.exec(value);
@@ -84,6 +86,10 @@ export async function editHashlines(
 		path: fullPath,
 		changedLines: changes.reduce((count, edit) => count + Math.max(edit.end - edit.start, edit.lines.length), 0),
 	};
+}
+
+function fileVersion(bytes: Buffer): string {
+	return createHash("sha256").update(bytes).digest("hex");
 }
 
 function lineHash(line: string): string {

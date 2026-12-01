@@ -30,12 +30,14 @@ export default function (pi) {
 			return call("hashline_read", { path: s.file });
 		}
 		if (step === 2) {
-			const lines = JSON.parse(text(result)).content.split("\n");
+			const { content, version } = JSON.parse(text(result));
+			const lines = content.split("\n");
 			const line = lines.find((l) => l.includes(s.oldText));
 			if (!line) throw new Error("missing hashline target");
 			step++;
 			return call("hashline_edit", {
 				path: s.file,
+				version,
 				edits: [
 					{
 						op: "replace",

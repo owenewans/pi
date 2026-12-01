@@ -97,7 +97,7 @@ export default function codeExtension(pi: ExtensionAPI): void {
 		name: "hashline_read",
 		label: "Hashline read",
 		description:
-			"Read a UTF-8 file as LINE:HASH|text anchors for hashline_edit. Read again after changes; stale hashes are rejected. Supports pagination and preserves line endings.",
+			"Read a UTF-8 file as LINE:HASH|text anchors and return its full-file version for hashline_edit. Supports pagination and preserves line endings.",
 		parameters: Type.Object({
 			path: Type.String({ minLength: 1 }),
 			offset: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -112,9 +112,13 @@ export default function codeExtension(pi: ExtensionAPI): void {
 		name: "hashline_edit",
 		label: "Hashline edit",
 		description:
-			"Apply anchored line edits from the latest hashline_read. Each operation uses exact LINE:HASH anchors and an array of replacement lines. replace covers an inclusive range; insert_before/after use an anchor; append adds at EOF. Overlap or stale anchors fail without writing.",
+			"Apply line edits using the version returned by hashline_read, including for append. replace covers an inclusive LINE:HASH range; insert_before/after use a LINE:HASH anchor; append adds at EOF. Pass replacement lines as arrays of strings. Stale versions, stale anchors, and overlapping edits fail without writing.",
 		parameters: Type.Object({
 			path: Type.String({ minLength: 1 }),
+			version: Type.String({
+				pattern: "^[a-f0-9]{64}$",
+				description: "Full-file version returned by hashline_read",
+			}),
 			edits: Type.Array(
 				Type.Union([
 					Type.Object({
@@ -134,7 +138,7 @@ export default function codeExtension(pi: ExtensionAPI): void {
 			),
 		}),
 		async execute(_id, params, signal, _update, ctx) {
-			const result = await editHashlines(params.path, params.edits, ctx.cwd, signal);
+			const result = await editHashlines(params.path, params.version, params.edits, ctx.cwd, signal);
 			return { content: [{ type: "text", text: JSON.stringify(result) }], details: {} };
 		},
 	});
