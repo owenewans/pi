@@ -328,13 +328,14 @@ function restore(value: unknown, baseUrl: string): NativeModel[] | undefined {
 
 async function fingerprint(value: string): Promise<string> {
 	const hash = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-	return `antigravity-v4:${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+	// v4 could label a catalog with the endpoint at construction instead of the request endpoint.
+	return `antigravity-v5:${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
 export function antigravityProvider(): Provider<"antigravity"> {
-	const baseUrl = antigravityEndpoint();
-	const defaults = baseline(baseUrl);
-	let dynamicModels: NativeModel[] | undefined;
+	let baseUrl = antigravityEndpoint();
+	let defaults = baseline(baseUrl);
+	let dynamicCatalog: { etag: string; models: NativeModel[] } | undefined;
 	const streams = antigravityApi();
 	return {
 		id: "antigravity",
@@ -347,55 +348,72 @@ export function antigravityProvider(): Provider<"antigravity"> {
 				load: loadAntigravityOAuth,
 			}),
 		},
-		getModels: () => dynamicModels ?? defaults,
+		getModels: () => dynamicCatalog?.models ?? defaults,
 		refreshModels: async (context) => {
 			if (context.signal.aborted) return;
-			const restored = restore(context.stored?.models, baseUrl);
+			let endpoint = baseUrl;
+			let scope: { auth: ReturnType<typeof parseAntigravityAuth>; etag: string } | undefined;
+			let scopeError: unknown;
+			try {
+				endpoint = antigravityEndpoint();
+				const credential = context.credential;
+				if (credential) {
+					const identity = credential.type === "oauth" ? credential.refresh : credential.key;
+					if (identity?.trim()) {
+						const auth = parseAntigravityAuth(
+							credential.type === "api_key"
+								? identity
+								: JSON.stringify({ token: credential.access, projectId: credential.projectId }),
+						);
+						const etag = await fingerprint(JSON.stringify([credential.type, identity, auth.projectId, endpoint]));
+						scope = { auth, etag };
+					}
+				}
+			} catch (error) {
+				scopeError = error;
+			}
+			if (context.signal.aborted) return;
+			const stored = context.stored;
+			const restored = scope && stored?.etag === scope.etag ? restore(stored.models, endpoint) : undefined;
+			const nextCatalog =
+				restored && scope
+					? { etag: scope.etag, models: restored }
+					: dynamicCatalog?.etag === scope?.etag
+						? dynamicCatalog
+						: undefined;
+			const nextDefaults = endpoint === baseUrl ? defaults : baseline(endpoint);
 			if (
-				restored &&
+				(nextCatalog !== dynamicCatalog || nextDefaults !== defaults) &&
 				!(await context.publish({
 					update: () => {
-						dynamicModels = restored;
+						baseUrl = endpoint;
+						defaults = nextDefaults;
+						dynamicCatalog = nextCatalog;
 					},
 				}))
 			)
 				return;
-			if (!context.allowNetwork || context.signal.aborted || !context.credential) return;
-			const credential = context.credential;
-			const auth =
-				credential.type === "api_key"
-					? parseAntigravityAuth(credential.key ?? "")
-					: parseAntigravityAuth(
-							JSON.stringify({
-								token: credential.access,
-								projectId: credential.projectId,
-							}),
-						);
-			const etag = await fingerprint(
-				JSON.stringify([
-					credential.type === "oauth" ? credential.refresh : credential.key,
-					auth.projectId,
-					baseUrl,
-				]),
-			);
-			if (context.signal.aborted) return;
-			const checkedAt = context.stored?.checkedAt;
+			if (!context.allowNetwork || context.signal.aborted) return;
+			if (scopeError !== undefined) throw scopeError;
+			if (!scope) return;
+			const checkedAt = stored?.checkedAt;
 			if (
 				!context.force &&
 				restored &&
-				context.stored?.etag === etag &&
 				typeof checkedAt === "number" &&
 				Date.now() >= checkedAt &&
 				Date.now() - checkedAt < TTL
 			)
 				return;
+			if (antigravityEndpoint() !== endpoint) return;
+			const { auth, etag } = scope;
 			const data = await antigravityRequest("/v1internal:fetchAvailableModels", auth, context.signal);
-			if (context.signal.aborted) return;
-			const refreshed = catalog(data, defaults, baseUrl);
+			if (context.signal.aborted || antigravityEndpoint() !== endpoint) return;
+			const refreshed = catalog(data, nextDefaults, endpoint);
 			await context.publish({
 				persist: { models: refreshed, checkedAt: Date.now(), etag },
 				update: () => {
-					dynamicModels = refreshed;
+					dynamicCatalog = { etag, models: refreshed };
 				},
 			});
 		},

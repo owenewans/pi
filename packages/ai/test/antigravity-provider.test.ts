@@ -133,12 +133,67 @@ describe("Antigravity provider", () => {
 		for (const models of [null, {}, [null], [{ provider: "antigravity", api: "antigravity", id: "invalid" }]]) {
 			const target = antigravityProvider();
 			await harness(target).refresh({
-				stored: { models } as unknown as ModelsStoreEntry,
+				stored: { ...run.stored, models } as unknown as ModelsStoreEntry,
 				allowNetwork: false,
 			});
 			expect(target.getModels()).toHaveLength(4);
 		}
 	});
+
+	it.each([
+		["account", "account-b", "project-a", "https://daily-cloudcode-pa.googleapis.com"],
+		["project", "secret-access", "project-b", "https://daily-cloudcode-pa.googleapis.com"],
+		["endpoint", "secret-access", "project-a", "https://antigravity.example.test/custom"],
+	])(
+		"does not reuse another %s's catalog offline or during a failed refresh",
+		async (_, token, projectId, endpoint) => {
+			const fetch = mockCatalog();
+			const provider = antigravityProvider();
+			const defaults = provider.getModels();
+			const run = harness(provider);
+			await run.refresh();
+			const stored = run.stored;
+			const offlineProvider = antigravityProvider();
+			const offline = harness(offlineProvider);
+			await offline.refresh({ stored, allowNetwork: false });
+			expect(offlineProvider.getModels()).toEqual(provider.getModels());
+
+			vi.stubEnv("ANTIGRAVITY_BASE_URL", endpoint);
+			const switchedCredential = { type: "api_key" as const, key: JSON.stringify({ token, projectId }) };
+			const expected = defaults.map((model) => ({ ...model, baseUrl: endpoint }));
+			const freshProvider = antigravityProvider();
+			const fresh = harness(freshProvider);
+			await fresh.refresh({ credential: switchedCredential, stored, allowNetwork: false });
+			expect(freshProvider.getModels()).toEqual(expected);
+			expect(fresh.publications).toEqual([]);
+			await offline.refresh({ credential: switchedCredential, stored: undefined, allowNetwork: false });
+			expect(offlineProvider.getModels()).toEqual(expected);
+			expect(fetch).toHaveBeenCalledTimes(1);
+
+			fetch.mockImplementationOnce(async () => {
+				expect(provider.getModels()).toEqual(expected);
+				return new Response(null, { status: 503 });
+			});
+			await expect(run.refresh({ credential: switchedCredential })).rejects.toThrow("HTTP 503");
+			expect(fetch.mock.lastCall?.[0]).toBe(`${endpoint}/v1internal:fetchAvailableModels`);
+			expect(provider.getModels()).toEqual(expected);
+			expect(run.stored).toBe(stored);
+		},
+	);
+
+	it.each([undefined, { type: "api_key" as const, key: "invalid" }])(
+		"clears the held catalog offline when the credential cannot identify an account: %j",
+		async (credential) => {
+			const fetch = mockCatalog();
+			const provider = antigravityProvider();
+			const defaults = provider.getModels();
+			const run = harness(provider);
+			await run.refresh();
+			await run.refresh({ credential, allowNetwork: false });
+			expect(provider.getModels()).toEqual(defaults);
+			expect(fetch).toHaveBeenCalledTimes(1);
+		},
+	);
 
 	it("honors TTL, force, expiration and account changes", async () => {
 		const fetch = mockCatalog();
@@ -167,7 +222,8 @@ describe("Antigravity provider", () => {
 
 	it("accepts OAuth access/projectId and keeps freshness across token rotation", async () => {
 		const fetch = mockCatalog();
-		const run = harness(antigravityProvider());
+		const provider = antigravityProvider();
+		const run = harness(provider);
 		const oauth = {
 			type: "oauth" as const,
 			access: "secret-access",
@@ -176,7 +232,11 @@ describe("Antigravity provider", () => {
 			projectId: "project-a",
 		};
 		await run.refresh({ credential: oauth });
-		await run.refresh({ credential: { ...oauth, access: "rotated-access" } });
+		const rotated = { ...oauth, access: "rotated-access" };
+		const offline = antigravityProvider();
+		await harness(offline).refresh({ credential: rotated, stored: run.stored, allowNetwork: false });
+		expect(offline.getModels()).toEqual(provider.getModels());
+		await run.refresh({ credential: rotated });
 		expect(fetch).toHaveBeenCalledTimes(1);
 		expect(JSON.stringify(run.stored)).not.toMatch(/secret-access|secret-refresh/);
 	});
