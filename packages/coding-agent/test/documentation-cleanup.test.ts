@@ -8,7 +8,6 @@ import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 type VersionContext = {
 	session: { state: { messages: unknown[] } };
 	settingsManager: SettingsManager;
-	reportInstallTelemetry(version: string): void;
 };
 
 const prototype = InteractiveMode.prototype as unknown as {
@@ -28,25 +27,31 @@ describe("documentation cleanup", () => {
 		expect(prompt).not.toContain("README.md");
 	});
 
-	it("records the installed version independently of changelog files", () => {
-		const settingsManager = SettingsManager.fromStorage(new InMemorySettingsStorage());
-		const reportInstallTelemetry = vi.fn();
-		const context: VersionContext = { session: { state: { messages: [] } }, settingsManager, reportInstallTelemetry };
+	it("persists the installed version once without changelog files", async () => {
+		const storage = new InMemorySettingsStorage();
+		const settingsManager = SettingsManager.fromStorage(storage);
+		const setVersion = vi.spyOn(settingsManager, "setLastChangelogVersion");
+		const context: VersionContext = { session: { state: { messages: [] } }, settingsManager };
 		prototype.recordInstalledVersion.call(context);
-		expect(settingsManager.getLastChangelogVersion()).toBe(VERSION);
-		expect(reportInstallTelemetry).toHaveBeenCalledWith(VERSION);
+		await settingsManager.flush();
+		expect(SettingsManager.fromStorage(storage).getLastChangelogVersion()).toBe(VERSION);
+
 		prototype.recordInstalledVersion.call(context);
-		expect(reportInstallTelemetry).toHaveBeenCalledTimes(1);
+		expect(setVersion).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not send an install ping while resuming a conversation", () => {
-		const reportInstallTelemetry = vi.fn();
+	it("leaves the recorded version unchanged while resuming a conversation", async () => {
+		const storage = new InMemorySettingsStorage();
+		const settingsManager = SettingsManager.fromStorage(storage);
+		const previousVersion = "0.0.0";
+		settingsManager.setLastChangelogVersion(previousVersion);
+		await settingsManager.flush();
 		const context: VersionContext = {
 			session: { state: { messages: [{ role: "user", content: "fixture" }] } },
-			settingsManager: SettingsManager.fromStorage(new InMemorySettingsStorage()),
-			reportInstallTelemetry,
+			settingsManager,
 		};
 		prototype.recordInstalledVersion.call(context);
-		expect(reportInstallTelemetry).not.toHaveBeenCalled();
+		await settingsManager.flush();
+		expect(SettingsManager.fromStorage(storage).getLastChangelogVersion()).toBe(previousVersion);
 	});
 });
