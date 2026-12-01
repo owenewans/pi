@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../src/core/agent-session.ts";
@@ -110,7 +110,7 @@ describe("workflow goals with AgentSession", () => {
 			settingsManager,
 			sessionManager,
 			resourceLoader,
-			noTools: "all",
+			noTools: "builtin",
 		});
 		cleanups.push(async () => {
 			await session.abort();
@@ -134,7 +134,7 @@ describe("workflow goals with AgentSession", () => {
 		return { session, sessionManager, settingsManager, faux, events, goal, waitForSettled };
 	}
 
-	it("continues successful responses, including done, until /stop aborts the request", async () => {
+	it("continues without an explicit goal status until /stop aborts the request", async () => {
 		const { session, faux, events, goal, waitForSettled } = await setup();
 		const blocked = blockedResponse();
 		faux.setResponses([
@@ -150,7 +150,7 @@ describe("workflow goals with AgentSession", () => {
 		});
 		expect(faux.state.callCount).toBe(4);
 		expect(events.some((event) => event.type === "agent_settled")).toBe(false);
-		expect(goal()).toMatchObject({ data: { task, active: true } });
+		expect(goal()).toMatchObject({ data: { task, status: "active" } });
 		const hidden = session.messages.filter(
 			(message) => message.role === "custom" && message.customType === "goal-continue",
 		);
@@ -166,12 +166,31 @@ describe("workflow goals with AgentSession", () => {
 		await session.prompt("/stop");
 		await waitForSettled();
 		expect(blocked.aborted).toBe(true);
-		expect(goal()).toMatchObject({ data: { task, active: false } });
+		expect(goal()).toMatchObject({ data: { task, status: "paused" } });
 		expect(events).toContainEqual({ type: "agent_settled", aborted: true });
 		faux.appendResponses([fauxAssistantMessage("ordinary response")]);
 		await session.prompt("ordinary user prompt");
 		await waitForSettled(2);
 		expect(faux.state.callCount).toBe(5);
+	});
+
+	it.each([
+		["completed", "Target test passed", "The fix is verified"],
+		["blocked", "Missing fixture input", "Provide the fixture input to resume"],
+	] as const)("reports a goal as %s without more automatic continuations", async (status, reason, report) => {
+		const { session, faux, goal, waitForSettled } = await setup();
+		expect(session.getActiveToolNames()).not.toContain("update_goal");
+		expect(session.getActiveToolNames()).not.toContain("ask");
+		faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("update_goal", { status, reason }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(report),
+		]);
+		await session.prompt(`/goal ${task}`);
+		await waitForSettled();
+		expect(faux.state.callCount).toBe(2);
+		expect(goal()).toMatchObject({ data: { task, status, reason } });
+		expect(session.messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: report }] });
+		expect(session.getActiveToolNames()).not.toContain("update_goal");
 	});
 
 	it.each(["session.abort (Escape)", "/stop"])("pauses on %s and resumes only on explicit request", async (action) => {
@@ -187,7 +206,7 @@ describe("workflow goals with AgentSession", () => {
 		else await session.abort();
 		await waitForSettled();
 		expect(blocked.aborted).toBe(true);
-		expect(goal()).toMatchObject({ data: { task, active: false } });
+		expect(goal()).toMatchObject({ data: { task, status: "paused" } });
 		faux.appendResponses([fauxAssistantMessage("ordinary response")]);
 		await session.prompt("do not resume the goal");
 		await waitForSettled(2);
@@ -200,7 +219,7 @@ describe("workflow goals with AgentSession", () => {
 			timeout: 1500,
 			interval: 5,
 		});
-		expect(goal()).toMatchObject({ data: { task, active: true } });
+		expect(goal()).toMatchObject({ data: { task, status: "active" } });
 		await session.prompt("/stop");
 		await waitForSettled(3);
 		expect(faux.state.callCount).toBe(3);
@@ -248,7 +267,7 @@ describe("workflow goals with AgentSession", () => {
 		await session.prompt(`/goal ${task}`);
 		await waitForSettled();
 		expect(faux.state.callCount).toBe(1);
-		expect(goal()).toMatchObject({ data: { task, active: false } });
+		expect(goal()).toMatchObject({ data: { task, status: "paused" } });
 		expect(events).toContainEqual({ type: "agent_settled", aborted: false });
 		expect(session.messages).toContainEqual(
 			expect.objectContaining({
@@ -302,13 +321,13 @@ describe("workflow goals with AgentSession", () => {
 			}),
 		]);
 		expect(goalsDuringCompaction).toEqual([
-			{ task, active: true },
-			{ task, active: true },
+			{ task, status: "active" },
+			{ task, status: "active" },
 		]);
 		expect(sessionManager.getBranch()).toContainEqual(
 			expect.objectContaining({ type: "compaction", summary: expect.stringContaining(summary) }),
 		);
-		expect(goal()).toMatchObject({ data: { task, active: true } });
+		expect(goal()).toMatchObject({ data: { task, status: "active" } });
 		expect(events.some((event) => event.type === "agent_settled")).toBe(false);
 		expect(faux.state.callCount).toBe(5);
 		expect(blocked.context).toContain(summary);
@@ -319,7 +338,7 @@ describe("workflow goals with AgentSession", () => {
 		await session.prompt("/stop");
 		await waitForSettled();
 		expect(blocked.aborted).toBe(true);
-		expect(goal()).toMatchObject({ data: { task, active: false } });
+		expect(goal()).toMatchObject({ data: { task, status: "paused" } });
 		expect(events).toContainEqual({ type: "agent_settled", aborted: true });
 		expect(faux.state.callCount).toBe(5);
 	});
@@ -340,7 +359,7 @@ describe("workflow goals with AgentSession", () => {
 		const result = await session.compact();
 		expect(result.summary).toContain("authorized fixture task");
 		expect(sessionManager.getBranch().some((entry) => entry.type === "compaction")).toBe(true);
-		expect(goal()).toMatchObject({ data: { task, active: false } });
+		expect(goal()).toMatchObject({ data: { task, status: "paused" } });
 		const resumed = blockedResponse();
 		faux.appendResponses([resumed.response]);
 		await session.prompt("/goal resume");
@@ -349,7 +368,7 @@ describe("workflow goals with AgentSession", () => {
 			interval: 5,
 		});
 		expect(resumed.context).toContain(`Active goal: ${task}`);
-		expect(goal()).toMatchObject({ data: { task, active: true } });
+		expect(goal()).toMatchObject({ data: { task, status: "active" } });
 		await session.prompt("/stop");
 		await waitForSettled(3);
 		expect(faux.state.callCount).toBe(4);

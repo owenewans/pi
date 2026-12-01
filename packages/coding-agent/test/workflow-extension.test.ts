@@ -9,6 +9,11 @@ import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
 
 async function setup(session = SessionManager.inMemory()) {
 	const runtime = createExtensionRuntime();
+	let activeTools = ["ask", "todo"];
+	runtime.getActiveTools = () => activeTools;
+	runtime.setActiveTools = (names) => {
+		activeTools = names;
+	};
 	const sendUserMessage = vi.fn();
 	runtime.sendUserMessage = sendUserMessage;
 	runtime.appendEntry = (type, data) => {
@@ -156,6 +161,34 @@ describe("workflow tools", () => {
 		expect(fixture.input).not.toHaveBeenCalled();
 	});
 
+	it.each([false, true])("cancels a pending question with choices=%s", async (withChoices) => {
+		const fixture = await setup();
+		const controller = new AbortController();
+		const dialog = withChoices ? fixture.select : fixture.input;
+		dialog.mockImplementationOnce(
+			(_title, _options, opts) =>
+				new Promise((resolve) => {
+					(opts as { signal?: AbortSignal })?.signal?.addEventListener("abort", () => resolve(undefined), {
+						once: true,
+					});
+				}),
+		);
+		const result = fixture.extension.tools
+			.get("ask")!
+			.definition.execute(
+				"ask",
+				{ questions: [{ question: "First?", ...(withChoices ? { choices: ["preset"] } : {}) }] },
+				controller.signal,
+				undefined,
+				fixture.runner.createToolContext("fixture", undefined),
+			);
+		expect(dialog).toHaveBeenCalledWith("First?", withChoices ? ["preset", "Other (write an answer)"] : undefined, {
+			signal: controller.signal,
+		});
+		controller.abort();
+		await expect(result).rejects.toThrow();
+	});
+
 	it("reports that questions require a UI in print mode", async () => {
 		const fixture = await setup();
 		fixture.runner.setUIContext();
@@ -249,6 +282,41 @@ describe("workflow goals", () => {
 		await command(second, "goal", "resume");
 		expect(second.sendUserMessage).toHaveBeenCalledWith("test changes", { deliverAs: "followUp" });
 		expect((await boundary(second)).continue).toBe(true);
+	});
+
+	it.each(["completed", "blocked"] as const)("persists %s and only resumes when blocked", async (status) => {
+		const first = await setup();
+		await command(first, "goal", "test changes");
+		await first.extension.tools
+			.get("update_goal")!
+			.definition.execute(
+				"finish",
+				{ status, reason: "fixture reason" },
+				undefined,
+				undefined,
+				first.runner.createToolContext("fixture", undefined),
+			);
+		expect((await boundary(first)).continue).toBe(false);
+		const reopened = await setup(first.session);
+		await reopened.runner.emit({ type: "session_start", reason: "startup" });
+		expect(reopened.setWidget).toHaveBeenCalledWith("goal", expect.any(Function), { placement: "belowEditor" });
+		await command(reopened, "goal");
+		expect(reopened.notify).toHaveBeenLastCalledWith(
+			`${status}: test changes\nfixture reason`,
+			status === "blocked" ? "warning" : "info",
+		);
+		expect(reopened.sendUserMessage).not.toHaveBeenCalled();
+		await command(reopened, "goal", "resume");
+		expect(reopened.sendUserMessage).toHaveBeenCalledTimes(status === "blocked" ? 1 : 0);
+	});
+
+	it("reads legacy active goals as paused", async () => {
+		const fixture = await setup();
+		fixture.session.appendCustomEntry("goal", { task: "legacy goal", active: true });
+		await fixture.runner.emit({ type: "session_start", reason: "startup" });
+		await command(fixture, "goal");
+		expect(fixture.notify).toHaveBeenLastCalledWith("paused: legacy goal", "info");
+		expect(fixture.sendUserMessage).not.toHaveBeenCalled();
 	});
 
 	it("ignores malformed goal entries", async () => {

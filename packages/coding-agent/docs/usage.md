@@ -43,11 +43,11 @@ Windows Terminal reserves some Alt shortcuts. See [Terminal Setup](terminal-setu
 
 ## Run a continuous goal
 
-Use `/goal <task>` while idle to keep the agent working on that task until `/stop`. A normal completed response does not end the goal. Continuation prompts stay hidden; the footer shows `goal` while active.
+Use `/goal <task>` while idle to work across turns. The footer shows `goal` while active. The agent marks a goal `completed` after verifying the result, or `blocked` when it needs a prerequisite. It reports the result or blocker in chat. Both statuses stop automatic continuation. An ordinary reply does not end a goal.
 
-`/stop` disables continuation and aborts current work. Escape, a terminal provider error, or a cancelled question also pauses the goal. Use `/goal` to inspect it and `/goal resume` to continue. Goals follow the session branch and survive compaction; reopening a session or switching branches restores them paused.
+Use `/goal` to inspect the status and `/goal resume` to resume a paused or blocked goal. A completed goal cannot be resumed. `/stop` or Escape pauses an active goal and aborts the current turn. A terminal provider error or a cancelled question also pauses the goal. Goals follow the session branch and survive compaction. Reopening or switching branches pauses an active goal and preserves completed and blocked statuses.
 
-The loop has no turn or token budget. It keeps making model requests until stopped or paused.
+The loop does not impose a turn or token budget.
 
 ## Change the model or settings
 

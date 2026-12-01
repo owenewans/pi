@@ -36,7 +36,7 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 |---|---|
 | `/goal <task>` | Start continuous work on a task while idle |
 | `/goal` | Show the current goal and its status |
-| `/goal resume` | Resume a paused goal |
+| `/goal resume` | Resume a paused or blocked goal |
 | `/stop` | Pause the goal and abort current work |
 
 See [continuous goals](usage.md#run-a-continuous-goal) for interruption and session behavior.
