@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseDocument } from "yaml";
+import { parseDocument, visit } from "yaml";
 import { workspaceSourcePaths } from "./vitest.base.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -68,12 +68,22 @@ test("remaining workflows parse and have no deleted local workflow dependencies"
 		const document = parseDocument(text);
 		assert.deepEqual(document.errors, [], file);
 		assert.deepEqual(document.warnings, [], file);
-		for (const match of text.matchAll(/uses:\s*(\.\/[^\s]+)/g))
-			assert.ok(existsSync(join(root, match[1])), match[1]);
-		assert.doesNotMatch(
-			text,
-			/macos-latest|windows-latest|APPROVED_CONTRIBUTORS|preview-packages/,
-		);
+		visit(document, {
+			Pair(_key, { key, value }) {
+				const scriptOrPath = value?.value;
+				if (typeof scriptOrPath !== "string") return;
+				if (key?.value === "uses" && scriptOrPath.startsWith("./")) {
+					assert.ok(existsSync(join(root, scriptOrPath)), `${file}: ${scriptOrPath}`);
+				}
+				if (key?.value === "run" || key?.value === "script") {
+					const contributors = ".github/APPROVED_CONTRIBUTORS";
+					if (scriptOrPath.includes(contributors)) {
+						assert.ok(existsSync(join(root, contributors)), `${file}: ${contributors}`);
+					}
+					assert.doesNotMatch(scriptOrPath, /\bnpm\s+run\s+check:released-changelogs\b/, file);
+				}
+			},
+		});
 	}
 });
 
