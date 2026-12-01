@@ -65,4 +65,10 @@ describe("agent profile", () => {
 		expect(minimal.startsWith("you are the AI agent of fixture.\n\n")).toBe(true);
 		expect(minimal).not.toContain("website:");
 	});
+
+	it("renders personal rules without identity when setup has not run", () => {
+		const prompt = renderProfilePrompt();
+		expect(prompt).toContain("follow KISS, SOLID");
+		expect(renderProfilePrompt({ name: "fixture" })).toBe(`you are the AI agent of fixture.\n\n${prompt}`);
+	});
 });

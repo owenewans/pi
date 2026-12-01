@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,10 +8,10 @@ import { readBrowserMode } from "../src/core/browser-settings.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
-import { readProfile, writeProfile } from "../src/core/profile.ts";
+import { readProfile, renderProfilePrompt, writeProfile } from "../src/core/profile.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { loadSkillsFromDir } from "../src/core/skills.ts";
-import { normalizeBuildSystemPromptOptions } from "../src/core/system-prompt.ts";
+import { type BuildSystemPromptOptions, buildSystemPrompt } from "../src/core/system-prompt.ts";
 import profileExtension from "../src/extensions/profile/index.ts";
 import { createInMemoryModelRegistry } from "./model-runtime-test-utils.ts";
 
@@ -41,6 +41,11 @@ async function setup() {
 	const select = vi.fn<(...args: unknown[]) => Promise<string | undefined>>().mockResolvedValue("headless");
 	runner.setUIContext({ ...runner.createContext().ui, input, notify, select }, "tui");
 	return { extension, runner, input, notify, select };
+}
+
+async function promptOptions(runner: ExtensionRunner, options: BuildSystemPromptOptions = { cwd: directory }) {
+	const { systemPromptOptions } = await runner.emitBeforeAgentStart({ messageType: "user", prompt: "hello" }, options);
+	return systemPromptOptions;
 }
 
 describe("identity setup", () => {
@@ -126,26 +131,70 @@ describe("identity setup", () => {
 		expect(fixture.select).not.toHaveBeenCalled();
 	});
 
-	it("replaces only the default prompt and preserves an explicit user prompt", async () => {
-		writeProfile({ name: "fixture" });
+	it.each([
+		["private malformed data", "Agent profile contains invalid JSON"],
+		['{"name":5}', "Agent profile has invalid identity fields"],
+	])("allows /setup to replace an invalid profile: %s", async (text, error) => {
+		writeFileSync(join(directory, "profile.json"), text);
 		const fixture = await setup();
-		const handlers = fixture.extension.handlers.get("before_agent_start")!;
-		for (const customPrompt of [undefined, "explicit user instructions"]) {
-			const systemPromptOptions = normalizeBuildSystemPromptOptions({ cwd: process.cwd(), customPrompt });
-			for (const handler of handlers)
-				await handler(
-					{
-						type: "before_agent_start",
-						systemPrompt: "default",
-						systemPromptOptions,
-						source: "user",
-						prompt: "hello",
-						images: undefined,
-					},
-					fixture.runner.createContext(),
-				);
-			if (customPrompt) expect(systemPromptOptions.customPrompt).toBe(customPrompt);
-			else expect(systemPromptOptions.customPrompt).toContain("you are the AI agent of fixture.");
-		}
+		await fixture.runner.emit({ type: "session_start", reason: "startup" });
+		expect(fixture.notify).toHaveBeenCalledWith(`${error}; use /setup to replace it`, "error");
+		expect(fixture.input).not.toHaveBeenCalled();
+		expect(fixture.select).not.toHaveBeenCalled();
+		expect(buildSystemPrompt(await promptOptions(fixture.runner))).toContain(
+			`<profile>\n${renderProfilePrompt()}\n</profile>`,
+		);
+
+		for (const value of ["recovered", "", "", "", ""]) fixture.input.mockResolvedValueOnce(value);
+		await fixture.runner.getCommand("setup")!.handler("", fixture.runner.createCommandContext());
+		expect(readProfile()).toEqual({ name: "recovered" });
+		expect(buildSystemPrompt(await promptOptions(fixture.runner))).toContain(
+			"<profile>\nyou are the AI agent of recovered.",
+		);
+		fixture.notify.mockClear();
+		await fixture.runner.emit({ type: "session_start", reason: "reload" });
+		expect(fixture.notify).not.toHaveBeenCalled();
+	});
+
+	it("reports invalid profile errors in a headless session", async () => {
+		writeFileSync(join(directory, "profile.json"), "private malformed data");
+		const fixture = await setup();
+		const onError = vi.fn();
+		fixture.runner.setUIContext();
+		fixture.runner.onError(onError);
+		await fixture.runner.emit({ type: "session_start", reason: "startup" });
+		expect(onError).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ event: "session_start", error: "Agent profile contains invalid JSON" }),
+		);
+	});
+});
+
+describe("profile prompt section", () => {
+	it.each([undefined, { name: "fixture", website: "example.org" }])(
+		"appends personal rules and any identity without replacing the generated prompt: %j",
+		async (profile) => {
+			if (profile) writeProfile(profile);
+			const { runner } = await setup();
+			const base = { cwd: directory, toolSnippets: { read: "Read files" } };
+			const prompt = buildSystemPrompt(await promptOptions(runner, base));
+			expect(prompt).toContain("<tools>\n- read: Read files");
+			expect(prompt).toContain("<rules>\n- Use bash for file operations");
+			expect(prompt).toContain("<docs>\nPi documentation");
+			expect(prompt).toBe(`${buildSystemPrompt(base)}\n\n<profile>\n${renderProfilePrompt(profile)}\n</profile>`);
+		},
+	);
+
+	it.each([
+		{ customPrompt: "explicit user instructions" },
+		{ customPrompt: "" },
+		{ forceSystemPrompt: "exact replacement" },
+		{ forceSystemPrompt: "" },
+	])("leaves an explicit prompt override untouched: %j", async (override) => {
+		writeProfile({ name: "fixture" });
+		const { runner } = await setup();
+		const base = { cwd: directory, ...override };
+		const options = await promptOptions(runner, base);
+		expect(options.sections).not.toHaveProperty("profile");
+		expect(buildSystemPrompt(options)).toBe(buildSystemPrompt(base));
 	});
 });

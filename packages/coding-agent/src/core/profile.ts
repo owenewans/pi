@@ -59,8 +59,9 @@ const SYSTEM_RULES = [
 	"never search from /. do not print decorative terminal separators.",
 ].join("\n");
 
-/** Builds the user's concise default prompt, omitting unconfigured identity fields. */
-export function renderProfilePrompt(profile: AgentProfile): string {
+/** Renders personal rules and any configured identity fields. */
+export function renderProfilePrompt(profile?: AgentProfile): string {
+	if (!profile) return SYSTEM_RULES;
 	const identity = [`you are the AI agent of ${profile.name}.`];
 	for (const [label, value] of [
 		["website", profile.website],

@@ -7,7 +7,13 @@ import { type AgentProfile, readProfile, renderProfilePrompt, writeProfile } fro
 
 export default function profileExtension(pi: ExtensionAPI): void {
 	pi.on("resources_discover", () => ({ skillPaths: [getBundledSkillsPath()] }));
-	let profile = readProfile();
+	let profile: AgentProfile | undefined;
+	let profileError: string | undefined;
+	try {
+		profile = readProfile();
+	} catch (error) {
+		profileError = error instanceof Error ? error.message : "Could not read agent profile";
+	}
 	let settingUp = false;
 	const setupBrowserMode = async (ctx: ExtensionContext): Promise<boolean> => {
 		const mode = await ctx.ui.select("Browser mode", ["headless", "headed", "xvfb"]);
@@ -42,6 +48,7 @@ export default function profileExtension(pi: ExtensionAPI): void {
 			if (!(await setupBrowserMode(ctx))) return;
 			writeProfile(next);
 			profile = next;
+			profileError = undefined;
 			ctx.ui.notify("Identity saved", "info");
 		} finally {
 			settingUp = false;
@@ -49,13 +56,17 @@ export default function profileExtension(pi: ExtensionAPI): void {
 	};
 	pi.registerCommand("setup", { description: "Configure agent identity", handler: async (_args, ctx) => setup(ctx) });
 	pi.on("session_start", async (_event, ctx) => {
+		if (profileError) {
+			if (ctx.mode !== "tui") throw new Error(profileError);
+			ctx.ui.notify(`${profileError}; use /setup to replace it`, "error");
+			return;
+		}
 		if (ctx.mode !== "tui") return;
 		if (!profile) await setup(ctx);
 		else if (!readBrowserMode()) await setupBrowserMode(ctx);
 	});
-	pi.on("before_agent_start", (event) => {
-		// explicit user SYSTEM.md remains authoritative over the bundled default.
-		if (profile && !event.systemPromptOptions.customPrompt)
-			event.systemPromptOptions.customPrompt = renderProfilePrompt(profile);
+	pi.on("before_agent_start", ({ systemPromptOptions }) => {
+		if (systemPromptOptions.customPrompt !== undefined || systemPromptOptions.forceSystemPrompt !== undefined) return;
+		systemPromptOptions.sections.profile = renderProfilePrompt(profile);
 	});
 }
