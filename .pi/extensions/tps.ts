@@ -15,12 +15,11 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_end", (event, ctx) => {
-		if (!ctx.hasUI) return;
 		if (agentStartMs === null) return;
 
 		const elapsedMs = Date.now() - agentStartMs;
 		agentStartMs = null;
-		if (elapsedMs <= 0) return;
+		if (ctx.mode !== "tui" || elapsedMs <= 0) return;
 
 		let input = 0;
 		let output = 0;
