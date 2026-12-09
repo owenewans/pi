@@ -246,6 +246,7 @@ const lazyEntryPoints = {
 		"bedrock-converse-stream.js",
 	),
 	"github-copilot": join(aiDistDir, "auth", "oauth", "github-copilot.js"),
+	"google-ai-ultra": join(aiDistDir, "auth", "oauth", "google-ai-ultra.js"),
 	"image-resize-worker": join(
 		codingAgentDistDir,
 		"utils",

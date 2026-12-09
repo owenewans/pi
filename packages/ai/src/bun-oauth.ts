@@ -1,6 +1,7 @@
 import { anthropicOAuth } from "./auth/oauth/anthropic.ts";
 import { antigravityOAuth } from "./auth/oauth/antigravity.ts";
 import { githubCopilotOAuth } from "./auth/oauth/github-copilot.ts";
+import { createGoogleAiUltraOAuth } from "./auth/oauth/google-ai-ultra.ts";
 import { kimiCodingOAuth } from "./auth/oauth/kimi-coding.ts";
 import { registerBundledOAuthFlowLoaders } from "./auth/oauth/load.ts";
 import { metaOAuth } from "./auth/oauth/meta.ts";
@@ -18,6 +19,7 @@ export function registerBunOAuthFlows(): void {
 		openaiCodex: () => openaiCodexOAuth,
 		openaiChatGPT: () => openaiChatGPTOAuth,
 		githubCopilot: () => githubCopilotOAuth,
+		googleAiUltra: createGoogleAiUltraOAuth,
 		openrouter: () => openRouterOAuth,
 		kimiCoding: () => kimiCodingOAuth,
 		meta: () => metaOAuth,

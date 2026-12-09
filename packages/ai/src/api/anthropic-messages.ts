@@ -256,8 +256,7 @@ function getAnthropicCompat(model: Model<"anthropic-messages">) {
 		// Gateways that drop unknown request fields would silently turn a `continue` into a request
 		// without the earlier conversation, so the default is limited to Anthropic's own endpoint.
 		// Widen or remove this restriction once proxies generally forward the `thread` field.
-		supportsMessageThreads:
-			model.compat?.supportsMessageThreads ?? isAnthropicApiUrl(model.baseUrl),
+		supportsMessageThreads: model.compat?.supportsMessageThreads ?? isAnthropicApiUrl(model.baseUrl),
 	};
 }
 
@@ -821,7 +820,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				!isOAuth &&
 				firstParty &&
 				supportsAnthropicFastMode(model) &&
-				(options?.anthropicFastMode ?? (getProviderEnvValue("PI_ANTHROPIC_FAST_MODE", options?.env) === "1"));
+				(options?.anthropicFastMode ?? getProviderEnvValue("PI_ANTHROPIC_FAST_MODE", options?.env) === "1");
 			const requestOptions = {
 				...(options?.signal ? { signal: options.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
@@ -1472,10 +1471,7 @@ function buildParams(
 	const forcedTool = isForcedAnthropicToolChoice(options?.toolChoice);
 	// Sonnet 5.5 accepts between_tools instead of disabled on the official API.
 	const thinkingBetweenTools =
-		!forcedTool &&
-		options?.thinkingEnabled === false &&
-		model.id === "claude-sonnet-5-5" &&
-		flags.firstParty;
+		!forcedTool && options?.thinkingEnabled === false && model.id === "claude-sonnet-5-5" && flags.firstParty;
 	const thinkingDisabled =
 		model.reasoning && (forcedTool || options?.thinkingEnabled === false) && model.thinkingLevelMap?.off !== null;
 	// Neither disabled nor between_tools can change effort between messages.

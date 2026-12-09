@@ -30,7 +30,7 @@ import { collapseSystemMessages, withoutInitialSystemMessage } from "../utils/tr
 import { getJsonSchemaToolParameters, resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
 import { transformMessages } from "./transform-messages.ts";
 
-type GoogleApiType = "google-generative-ai" | "google-vertex" | "antigravity";
+type GoogleApiType = "google-generative-ai" | "google-vertex" | "google-interactions" | "antigravity";
 
 /**
  * Thinking level for Gemini models that use `thinkingLevel` instead of `thinkingBudget`.
