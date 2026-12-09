@@ -258,7 +258,11 @@ export class CacheWarmer {
 		run.extensionOverride = extensionOverride;
 		try {
 			const message = await this.models
-				.streamSimple(run.model, run.context, getCacheWarmingRequestOptions(run.options, run.controller.signal))
+				.streamSimple(
+					run.model,
+					run.context,
+					getCacheWarmingRequestOptions(run.options, run.controller.signal, run.model),
+				)
 				.result();
 			if (!this.validateRun(run)) return;
 			if (message.stopReason !== "error" && message.stopReason !== "aborted") {

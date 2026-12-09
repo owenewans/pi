@@ -2,6 +2,7 @@
 // whether a refresh pays for itself. Hosts own the scheduling; this module owns the numbers.
 import { calculateCost } from "./models.ts";
 import type { Api, Model, SimpleStreamOptions, Usage } from "./types.ts";
+import { isFirstPartyAnthropicMessages } from "./utils/anthropic-endpoint.ts";
 import { getProviderEnvValue } from "./utils/provider-env.ts";
 
 /** Whether a refresh is sent ("warm") or warming ends until the next real request ("stop"). */
@@ -71,12 +72,20 @@ export function isCacheWarmingReplayable(model: Model<Api>, options: SimpleStrea
 	return (model as Model<"anthropic-messages">).compat?.forceAdaptiveThinking === true;
 }
 
-/**
- * The options of a refresh: the request's own, capped at one output token, without retries, and without replacing the
- * conversation's provider thread state (the refresh repeats the last request).
- */
-export function getCacheWarmingRequestOptions<T extends SimpleStreamOptions>(options: T, signal: AbortSignal): T {
-	return { ...options, maxTokens: 1, disableContinuation: true, maxRetries: 0, signal };
+/** A refresh generates at most one token and never updates provider continuation state. */
+export function getCacheWarmingRequestOptions<T extends SimpleStreamOptions>(
+	options: T,
+	signal: AbortSignal,
+	model?: Model<Api>,
+): T {
+	const native = model && isFirstPartyAnthropicMessages(model) && isCacheWarmingReplayable(model, options);
+	return {
+		...options,
+		...(native ? { cachePrewarm: true } : { maxTokens: 1, cachePrewarm: false }),
+		disableContinuation: true,
+		maxRetries: 0,
+		signal,
+	};
 }
 
 /** Decide whether refreshing the cache entry of a `promptTokens`-token request pays for itself in `phase`. */

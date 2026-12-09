@@ -109,7 +109,7 @@ export class ConversationWarmers {
 			const message = await run.models.completeSimple(
 				model,
 				{ messages: [...messages] },
-				getCacheWarmingRequestOptions(options, run.controller.signal),
+				getCacheWarmingRequestOptions(options, run.controller.signal, model),
 			);
 			if (this.#runs.get(conversationId) !== run) return;
 			if (message.stopReason !== "error" && message.stopReason !== "aborted")

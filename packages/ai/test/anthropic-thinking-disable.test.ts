@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { getModel, streamSimple } from "../src/compat.ts";
+import { getModel, stream, streamSimple } from "../src/compat.ts";
 import type { Context, Model, SimpleStreamOptions } from "../src/types.ts";
 
 interface AnthropicThinkingPayload {
 	thinking?: { type: string; budget_tokens?: number; display?: string };
 	output_config?: { effort?: string };
+	tool_choice?: { type: "any" | "tool"; name?: string };
+	messages?: { output_config?: { effort?: string } }[];
 }
 
 class PayloadCaptured extends Error {
@@ -23,11 +25,12 @@ function makePayloadCaptureContext(): Context {
 async function capturePayload(
 	model: Model<"anthropic-messages">,
 	options?: SimpleStreamOptions,
+	baseUrl = "http://127.0.0.1:9",
 ): Promise<AnthropicThinkingPayload> {
 	let capturedPayload: AnthropicThinkingPayload | undefined;
 	const payloadCaptureModel: Model<"anthropic-messages"> = {
 		...model,
-		baseUrl: "http://127.0.0.1:9",
+		baseUrl,
 	};
 
 	const s = streamSimple(payloadCaptureModel, makePayloadCaptureContext(), {
@@ -110,6 +113,43 @@ async function runWithoutReasoning(model: Model<"anthropic-messages">): Promise<
 }
 
 describe("Anthropic thinking disable payload", () => {
+	it.each([
+		["claude-haiku-4-5", { thinking: { type: "disabled" } }],
+		["claude-opus-5", { thinking: { type: "disabled" } }],
+		["claude-fable-5-2", { output_config: { effort: "low" } }],
+	] as const)("uses tool-compatible thinking on %s", async (id, expected) => {
+		let payload: AnthropicThinkingPayload | undefined;
+		const context = {
+			...makePayloadCaptureContext(),
+			tools: [{ name: "lookup", description: "Look up a value", parameters: { type: "object" as const } }],
+		};
+		await stream(getModel("anthropic", id), context, {
+			apiKey: "fake-key",
+			thinkingEnabled: true,
+			effort: "high",
+			toolChoice: { type: "tool", name: "lookup" },
+			onPayload: (body) => {
+				payload = body as AnthropicThinkingPayload;
+				throw new PayloadCaptured();
+			},
+		}).result();
+
+		expect(payload).toMatchObject({ ...expected, tool_choice: { type: "tool", name: "lookup" } });
+		expect(payload?.messages?.some((message) => message.output_config)).toBe(false);
+		if (id === "claude-fable-5-2") expect(payload?.thinking).toBeUndefined();
+	});
+
+	it("uses between_tools without changing effort on the first-party Sonnet 5.5 route", async () => {
+		const model = getModel("anthropic", "claude-sonnet-5-5");
+		const official = await capturePayload(model, undefined, "https://api.anthropic.com");
+		const proxy = await capturePayload(model);
+
+		expect(official.thinking).toEqual({ type: "between_tools" });
+		expect(official.output_config).toBeUndefined();
+		expect(official.messages?.some((message) => message.output_config)).toBe(false);
+		expect(proxy.thinking?.type).not.toBe("between_tools");
+	});
+
 	it("sends thinking.type=disabled for budget-based reasoning models when thinking is off", async () => {
 		const payload = await capturePayload(getModel("anthropic", "claude-haiku-4-5"));
 

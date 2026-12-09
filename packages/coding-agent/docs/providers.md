@@ -90,6 +90,8 @@ Anthropic also recognizes `ANTHROPIC_OAUTH_TOKEN` as an API credential and `ANTH
 
 With no key or token set, Anthropic uses workload identity federation when `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_IDENTITY_TOKEN_FILE` are set: the Anthropic SDK exchanges the identity token for a short-lived access token and refreshes it itself (re-reading the identity token file, so keep that file fresh for long sessions). `ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID` are passed through when set.
 
+Set `PI_ANTHROPIC_FAST_MODE=1` to request [fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode) on supported Claude models via Anthropic's API. Fast mode is off by default, costs twice the standard token rates, and does not apply to subscription OAuth or proxy endpoints. If the API rejects fast mode before streaming, Pi can fall back to standard speed.
+
 ## Load an API key from a command
 
 To use a secret manager without writing the resolved key to disk, set a provider's `key` in `auth.json` to a command prefixed with `!`:

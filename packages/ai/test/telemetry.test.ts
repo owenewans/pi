@@ -154,6 +154,18 @@ describe("AI telemetry", () => {
 		},
 	);
 
+	it("records Anthropic's reported inference speed on the existing request span", async () => {
+		const telemetry = new InMemoryTelemetryContext();
+		const result = message();
+		result.usage.anthropicSpeed = "fast";
+		const { models } = setup(result);
+		await telemetry.startSpan({ name: "caller" }, (span) =>
+			models.completeSimple(model, { messages: [] }, { telemetry: span }),
+		);
+		await settled(telemetry);
+		expect(telemetry.getSpans()[1].attributes["usage.anthropic_speed"]).toBe("fast");
+	});
+
 	it.each(["error", "aborted"] as const)("reports %s status without error attributes or events", async (reason) => {
 		const telemetry = new InMemoryTelemetryContext();
 		const result = { ...message(reason), errorMessage: "error-secret" };

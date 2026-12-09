@@ -54,6 +54,23 @@ const effort: NonNullable<ModelsDevV2Model["capabilities"]["reasoning"]["effort"
 	"max",
 ];
 
+it("gives Fable 5.1 a fallback that accepts per-message effort", () => {
+	const models = generateCatalog(
+		{
+			anthropic: {
+				models: {
+					"claude-fable-5-1": claudeModel("claude-fable-5-1", { supported: true, effort }),
+					"claude-opus-5": claudeModel("claude-opus-5", { supported: true, effort }),
+					"claude-opus-4-8": claudeModel("claude-opus-4-8", { supported: true, effort }),
+				},
+			},
+		},
+		"anthropic",
+	);
+	const model = models["claude-fable-5-1"] as Model<"anthropic-messages">;
+	expect(model.compat?.allowedFallbackModels?.map((fallback) => fallback.model)).toEqual(["claude-opus-5"]);
+});
+
 describe("Claude thinking off", () => {
 	// Copilot lists no thinking toggle on any Claude model; Sonnet 5.5 rejects `disabled` there (#12429).
 	it("follows the thinking toggle of Anthropic's own models.dev entry on other hosts", () => {

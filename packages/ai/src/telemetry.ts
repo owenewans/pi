@@ -34,6 +34,11 @@ const request = {
 		"usage.output": { type: "number", description: "Output tokens." },
 		"usage.cache_read": { type: "number", description: "Cache-read tokens." },
 		"usage.cache_write": { type: "number", description: "Cache-write tokens." },
+		"usage.anthropic_speed": {
+			type: "string",
+			description: "Inference speed reported by Anthropic.",
+			values: ["standard", "fast"],
+		},
 		"cost.total": { type: "number", description: "Total request cost in USD." },
 		"response.id": { type: "string", description: "Provider response identifier.", cardinality: "high" },
 	},
@@ -186,6 +191,7 @@ export function observeModelRequest(
 					"usage.output": message.usage.output,
 					"usage.cache_read": message.usage.cacheRead,
 					"usage.cache_write": message.usage.cacheWrite,
+					"usage.anthropic_speed": message.usage.anthropicSpeed,
 					"cost.total": message.usage.cost.total,
 					"response.id": message.responseId,
 				});

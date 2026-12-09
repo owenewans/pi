@@ -272,6 +272,12 @@ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
 	 * state ignore it.
 	 */
 	disableContinuation?: boolean;
+	/** Refresh the prompt cache without generating output. Supported by the first-party Anthropic Messages API. */
+	cachePrewarm?: boolean;
+	/** Request fast inference on supported first-party Claude models. Fast mode has separate pricing. */
+	anthropicFastMode?: boolean;
+	/** Maximum time between stream reads, in milliseconds, for providers that support it. 0 disables the watchdog. */
+	streamIdleTimeoutMs?: number;
 	/**
 	 * WebSocket connect timeout in milliseconds for providers that support
 	 * WebSocket transports. This covers the connection/open handshake only;
@@ -489,6 +495,8 @@ export interface Usage {
 	cacheWrite: number;
 	/** Subset of `cacheWrite` written with 1h retention. Only Anthropic reports this split. */
 	cacheWrite1h?: number;
+	/** Inference speed reported by Anthropic, if available. */
+	anthropicSpeed?: "standard" | "fast";
 	/**
 	 * Reasoning/thinking tokens, when the provider reports them. This is a subset of
 	 * `output`: `output` already includes these tokens. Set to a number (possibly 0) by

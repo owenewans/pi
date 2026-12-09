@@ -325,6 +325,11 @@ describe("Anthropic message threads", () => {
 		["tool choice", {}, { options: { toolChoice: "any" } }],
 		["cache retention", {}, { options: { cacheRetention: "long" } }],
 		[
+			"inference speed",
+			{ model: { ...baseModel, id: "claude-opus-5-5" } },
+			{ model: { ...baseModel, id: "claude-opus-5-5" }, options: { anthropicFastMode: true } },
+		],
+		[
 			"thinking level",
 			{ model: { ...baseModel, reasoning: true }, options: { thinkingEnabled: true, thinkingBudgetTokens: 1024 } },
 			{ model: { ...baseModel, reasoning: true }, options: { thinkingEnabled: true, thinkingBudgetTokens: 2048 } },

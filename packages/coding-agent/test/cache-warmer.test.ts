@@ -159,7 +159,7 @@ describe("cache warming", () => {
 				reasoning: "high",
 				sessionId: "s",
 				transformHeaders,
-				maxTokens: 1,
+				cachePrewarm: true,
 				maxRetries: 0,
 				disableContinuation: true,
 			},

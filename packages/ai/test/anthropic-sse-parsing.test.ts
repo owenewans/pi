@@ -1,6 +1,6 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { Type } from "typebox";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
 import { transformMessages } from "../src/api/transform-messages.ts";
 import { getModel, normalizeContext } from "../src/compat.ts";
@@ -110,6 +110,95 @@ function createResponseModelSseResponse(model: string, contentBlock: ResponseCon
 }
 
 describe("Anthropic raw SSE parsing", () => {
+	afterEach(() => vi.useRealTimers());
+
+	function liveStream(streamIdleTimeoutMs = 100, signal?: AbortSignal) {
+		vi.useFakeTimers();
+		const cancel = vi.fn();
+		let controller!: ReadableStreamDefaultController<Uint8Array>;
+		const body = new ReadableStream<Uint8Array>({
+			start: (next) => {
+				controller = next;
+			},
+			cancel,
+		});
+		const send = (event: { event: string; data: string }) => {
+			controller.enqueue(new TextEncoder().encode(`event: ${event.event}\ndata: ${event.data}\n\n`));
+		};
+		const pending = streamAnthropic(
+			getModel("anthropic", "claude-haiku-4-5"),
+			normalizeContext({
+				messages: [{ role: "user", content: "Hello", timestamp: 1 }],
+			}),
+			{
+				client: createFakeAnthropicClient(new Response(body)),
+				streamIdleTimeoutMs,
+				signal,
+			},
+		).result();
+		return { pending, send, cancel };
+	}
+
+	const ping = { event: "ping", data: '{"type":"ping"}' };
+
+	it("cancels a silent stream while waiting for the first event", async () => {
+		const { pending, cancel } = liveStream();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(await pending).toMatchObject({
+			stopReason: "error",
+			errorMessage: "Anthropic stream stalled while waiting for the next event",
+		});
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
+	it("bounds repeated pings and empty deltas without semantic progress", async () => {
+		const { pending, send, cancel } = liveStream();
+		send(minimalAnthropicEvents[0]);
+		send(minimalAnthropicEvents[1]);
+		for (let i = 0; i < 7; i++) {
+			await vi.advanceTimersByTimeAsync(50);
+			send(
+				i % 2 === 0
+					? ping
+					: {
+							event: "content_block_delta",
+							data: '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}',
+						},
+			);
+		}
+		await vi.advanceTimersByTimeAsync(50);
+		expect(await pending).toMatchObject({
+			stopReason: "error",
+			errorMessage: "Anthropic stream stalled while waiting for the next event",
+		});
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
+	it("allows short ping-bridged gaps and finishes at message_stop without waiting for EOF", async () => {
+		const { pending, send, cancel } = liveStream();
+		send(minimalAnthropicEvents[0]);
+		send(minimalAnthropicEvents[1]);
+		await vi.advanceTimersByTimeAsync(75);
+		send(ping);
+		await vi.advanceTimersByTimeAsync(75);
+		for (const event of minimalAnthropicEvents.slice(2)) send(event);
+		expect(await pending).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: "Hello" }],
+		});
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
+	it("aborts a pending body read even when the watchdog is disabled", async () => {
+		const controller = new AbortController();
+		const { pending, cancel } = liveStream(0, controller.signal);
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(cancel).not.toHaveBeenCalled();
+		controller.abort();
+		expect(await pending).toMatchObject({ stopReason: "aborted" });
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
 	it("forwards parsed provider stream events in order", async () => {
 		const model = getModel("anthropic", "claude-haiku-4-5");
 		const providerEvents: unknown[] = [];

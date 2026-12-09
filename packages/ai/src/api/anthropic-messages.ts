@@ -1,6 +1,7 @@
 import Anthropic, { type ClientOptions } from "@anthropic-ai/sdk";
 import type {
 	BetaInputTransformation,
+	BetaMessage,
 	BetaStopReason,
 	BetaTool,
 	BetaCacheControlEphemeral as CacheControlEphemeral,
@@ -17,7 +18,6 @@ import {
 	ANTHROPIC_SERVICE_ACCOUNT_ID_ENV,
 	ANTHROPIC_WORKSPACE_ID_ENV,
 } from "../env-api-keys.ts";
-import { calculateCost } from "../models.ts";
 import { registerSessionResourceCleanup } from "../session-resources.ts";
 import type {
 	Api,
@@ -35,7 +35,9 @@ import type {
 	TextContent,
 	Tool,
 	ToolResultMessage,
+	Usage,
 } from "../types.ts";
+import { isAnthropicApiUrl, isFirstPartyAnthropicMessages } from "../utils/anthropic-endpoint.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { withCauseDetail } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
@@ -51,7 +53,7 @@ import {
 import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { retryProviderRequest } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
-import { type ServerSentEvent, SseDecoder } from "../utils/sse.ts";
+import { SseDecoder } from "../utils/sse.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
 import {
@@ -61,6 +63,13 @@ import {
 	type TranscriptContext,
 } from "../utils/transcript.ts";
 
+import {
+	ANTHROPIC_FAST_MODE_BETA,
+	applyResponseSpeed,
+	calculateAnthropicCost,
+	isFastModeRejection,
+	supportsAnthropicFastMode,
+} from "./anthropic-fast-mode.ts";
 import {
 	getJsonSchemaToolParameters,
 	prefersJsonSchemaStrictSampling,
@@ -247,7 +256,8 @@ function getAnthropicCompat(model: Model<"anthropic-messages">) {
 		// Gateways that drop unknown request fields would silently turn a `continue` into a request
 		// without the earlier conversation, so the default is limited to Anthropic's own endpoint.
 		// Widen or remove this restriction once proxies generally forward the `thread` field.
-		supportsMessageThreads: model.compat?.supportsMessageThreads ?? model.baseUrl.includes("api.anthropic.com"),
+		supportsMessageThreads:
+			model.compat?.supportsMessageThreads ?? isAnthropicApiUrl(model.baseUrl),
 	};
 }
 
@@ -324,7 +334,7 @@ function hashThreadPrefix(
 	params: MessageCreateParamsStreaming,
 	messages: readonly unknown[],
 ): string {
-	const { system, tools, thinking, output_config, tool_choice, betas, fallbacks } = params;
+	const { system, tools, thinking, output_config, tool_choice, betas, fallbacks, speed } = params;
 	const settings = JSON.stringify([
 		model.provider,
 		model.baseUrl,
@@ -336,6 +346,7 @@ function hashThreadPrefix(
 		tool_choice,
 		betas,
 		fallbacks,
+		speed,
 	]);
 	const conversation = JSON.stringify(messages, (key, value: unknown) => {
 		// Cache markers don't change what a message means, but they move: pi puts one on the newest
@@ -454,6 +465,7 @@ function recordThreadReply(
 	// `responseModel` is set only when a fallback model answered; the server does not store those
 	// replies, so they cannot be continued.
 	if (output.responseId === undefined || output.responseModel !== undefined) return;
+	if (params.speed === "fast" && output.usage.anthropicSpeed === "standard") return;
 	// Convert the reply like the next request will, keeping only the assistant message
 	// (transformMessages adds placeholder results for trailing tool calls).
 	const reply = convertMessages(
@@ -623,72 +635,105 @@ const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
 	"content_block_stop",
 ]);
 
-async function* iterateSseMessages(
-	body: ReadableStream<Uint8Array>,
-	signal?: AbortSignal,
-): AsyncGenerator<ServerSentEvent> {
-	const reader = body.getReader();
-	const sse = new SseDecoder();
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 900_000;
 
-	try {
-		while (true) {
-			if (signal?.aborted) {
-				throw new Error("Request was aborted");
-			}
-
-			const { value, done } = await reader.read();
-			if (done) {
-				break;
-			}
-
-			yield* sse.push(value);
-		}
-
-		yield* sse.end();
-	} finally {
-		reader.releaseLock();
+function isStreamProgress(event: RawMessageStreamEvent): boolean {
+	if (event.type !== "content_block_delta") return true;
+	switch (event.delta.type) {
+		case "text_delta":
+			return event.delta.text.length > 0;
+		case "thinking_delta":
+			return event.delta.thinking.length > 0;
+		case "input_json_delta":
+			return event.delta.partial_json.length > 0;
+		case "signature_delta":
+			return event.delta.signature.length > 0;
+		default:
+			return true;
 	}
 }
 
 async function* iterateAnthropicEvents(
 	response: Response,
-	signal?: AbortSignal,
+	options?: AnthropicOptions,
 ): AsyncGenerator<RawMessageStreamEvent> {
 	if (!response.body) {
 		throw new Error("Attempted to iterate over an Anthropic response with no body");
 	}
 
+	const signal = options?.signal;
+	const configuredTimeout =
+		options?.streamIdleTimeoutMs ?? Number(getProviderEnvValue("PI_STREAM_IDLE_TIMEOUT_MS", options?.env));
+	const idleMs = Number.isFinite(configuredTimeout)
+		? Math.min(configuredTimeout, 2 ** 31 - 1)
+		: DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+	const reader = response.body.getReader();
+	const decoder = new SseDecoder();
 	let sawMessageStart = false;
-	let sawMessageEnd = false;
+	let lastProgress = Date.now();
+	let failure: Error | undefined;
+	const cancel = (error?: Error) => {
+		failure ??= error;
+		void reader.cancel(error).catch(() => {});
+	};
+	const onAbort = () => cancel(new Error("Request was aborted"));
+	signal?.addEventListener("abort", onAbort, { once: true });
 
-	for await (const sse of iterateSseMessages(response.body, signal)) {
-		if (sse.event === "error") {
-			throw new Error(sse.data);
-		}
-
-		if (!ANTHROPIC_MESSAGE_EVENTS.has(sse.event ?? "")) {
-			continue;
-		}
-
-		try {
-			const event = parseJsonWithRepair<RawMessageStreamEvent>(sse.data);
-			if (event.type === "message_start") {
-				sawMessageStart = true;
-			} else if (event.type === "message_stop") {
-				sawMessageEnd = true;
+	try {
+		if (signal?.aborted) onAbort();
+		while (!failure) {
+			// Bytes and keepalives bridge short gaps, but cannot keep a wedged model alive indefinitely.
+			const remaining = idleMs > 0 ? Math.min(idleMs, lastProgress + 4 * idleMs - Date.now()) : undefined;
+			if (remaining !== undefined && remaining <= 0) {
+				throw new Error("Anthropic stream stalled while waiting for the next event");
 			}
-			yield event;
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			throw new Error(
-				`Could not parse Anthropic SSE event ${sse.event}: ${message}; data=${sse.data}; raw=${sse.raw.join("\\n")}`,
-			);
-		}
-	}
+			const timeout =
+				remaining === undefined
+					? undefined
+					: setTimeout(() => {
+							cancel(new Error("Anthropic stream stalled while waiting for the next event"));
+						}, remaining);
+			const { value, done } = await reader.read().finally(() => clearTimeout(timeout));
+			if (failure) throw failure;
 
-	if (sawMessageStart && !sawMessageEnd) {
-		throw new Error("Anthropic stream ended before message_stop");
+			for (const sse of done ? decoder.end() : decoder.push(value)) {
+				if (failure) throw failure;
+				if (sse.event === "error") throw new Error(sse.data);
+				if (!ANTHROPIC_MESSAGE_EVENTS.has(sse.event ?? "")) continue;
+				let event: RawMessageStreamEvent;
+				try {
+					event = parseJsonWithRepair<RawMessageStreamEvent>(sse.data);
+					if (!event || event.type !== sse.event) throw new Error("SSE event and payload type do not match");
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					throw new Error(
+						`Could not parse Anthropic SSE event ${sse.event}: ${message}; data=${sse.data}; raw=${sse.raw.join("\\n")}`,
+					);
+				}
+				if (event.type === "message_start") sawMessageStart = true;
+				yield event;
+				if (event.type === "message_stop") return;
+				if (isStreamProgress(event)) lastProgress = Date.now();
+			}
+			if (done) break;
+		}
+		if (failure) throw failure;
+		if (sawMessageStart) throw new Error("Anthropic stream ended before message_stop");
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
+		cancel();
+		reader.releaseLock();
 	}
+}
+
+function applyInitialUsage(usage: Usage, source: BetaMessage["usage"]): void {
+	usage.input = source.input_tokens ?? 0;
+	usage.output = source.output_tokens ?? 0;
+	usage.cacheRead = source.cache_read_input_tokens ?? 0;
+	usage.cacheWrite = source.cache_creation_input_tokens ?? 0;
+	usage.cacheWrite1h = source.cache_creation?.ephemeral_1h_input_tokens ?? 0;
+	usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+	applyResponseSpeed(usage, source.speed);
 }
 
 export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
@@ -731,6 +776,15 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			// the endpoint rejected threads ("off") still send the threads beta, which the resend that
 			// turned them off was accepted with; `prepareThreadRequest()` just sends no `thread`.
 			const threadSessionId = compat.supportsMessageThreads ? cacheSessionId : undefined;
+			const prewarm = options?.cachePrewarm === true;
+			if (
+				prewarm &&
+				(!isFirstPartyAnthropicMessages(model) ||
+					cacheRetention === "none" ||
+					(options?.client && !isAnthropicApiUrl(options.client.baseURL)))
+			) {
+				throw new Error("Anthropic cache prewarm requires the official Messages endpoint and prompt caching");
+			}
 
 			if (options?.client) {
 				client = options.client;
@@ -762,18 +816,33 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				client = created.client;
 				isOAuth = created.isOAuthToken;
 			}
+			const firstParty = isFirstPartyAnthropicMessages(model) && isAnthropicApiUrl(client.baseURL);
+			let fastMode =
+				!isOAuth &&
+				firstParty &&
+				supportsAnthropicFastMode(model) &&
+				(options?.anthropicFastMode ?? (getProviderEnvValue("PI_ANTHROPIC_FAST_MODE", options?.env) === "1"));
 			const requestOptions = {
 				...(options?.signal ? { signal: options.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 				maxRetries: 0,
 			};
 			const send = (body: ThreadedParams) =>
-				retryProviderRequest(() => client.beta.messages.create(body, requestOptions).asResponse(), {
-					maxRetries: options?.maxRetries,
-					maxRetryDelayMs: options?.maxRetryDelayMs,
-					signal: options?.signal,
-					onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
-				});
+				retryProviderRequest(
+					() => {
+						const request = prewarm
+							? client.beta.messages.create({ ...body, max_tokens: 0, stream: false }, requestOptions)
+							: client.beta.messages.create(body, requestOptions);
+						return request.asResponse();
+					},
+					{
+						maxRetries: options?.maxRetries,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
+						signal: options?.signal,
+						noRetryStatuses: fastMode && !prewarm && body.speed === "fast" ? [429, 529] : undefined,
+						onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
+					},
+				);
 			let disablePreferredStrictTools = hasExceededStrictToolLimits(options?.sessionId);
 			let response: Response;
 			let params: MessageCreateParamsStreaming;
@@ -784,15 +853,33 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				const built = buildParams(model, normalizedContext, isOAuth, options, {
 					disablePreferredStrictTools,
 					messageThreads: threadSessionId !== undefined,
+					fastMode,
+					firstParty,
 				});
 				if (built.providerThinkingLevel) output.providerThinkingLevel = built.providerThinkingLevel;
 				params = built.params;
 				const nextParams = await options?.onPayload?.(params, model);
 				if (nextParams !== undefined) {
-					params = { ...(nextParams as MessageCreateParamsStreaming), stream: true };
+					params = {
+						...(nextParams as MessageCreateParamsStreaming),
+						stream: true,
+					};
+				}
+				if (
+					prewarm &&
+					(params.thinking?.type === "enabled" ||
+						params.tool_choice?.type === "any" ||
+						params.tool_choice?.type === "tool" ||
+						params.output_config?.format ||
+						"output_format" in params ||
+						"thread" in params)
+				) {
+					throw new Error(
+						"Anthropic cache prewarm (max_tokens: 0) does not support budget thinking, forced tools, structured output, or threads",
+					);
 				}
 				const prepared =
-					threadSessionId !== undefined && options?.disableContinuation !== true
+					!prewarm && threadSessionId !== undefined && options?.disableContinuation !== true
 						? prepareThreadRequest(model, threadSessionId, params)
 						: undefined;
 				try {
@@ -803,6 +890,20 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					thread = sent.thread;
 					break;
 				} catch (error) {
+					if (
+						fastMode &&
+						!prewarm &&
+						params.speed === "fast" &&
+						!options?.signal?.aborted &&
+						isFastModeRejection(error)
+					) {
+						fastMode = false;
+						appendAssistantMessageDiagnostic(output, {
+							type: "anthropic_fast_mode_fallback",
+							timestamp: Date.now(),
+						});
+						continue;
+					}
 					// Only downgrade a rejected request, never an already-started stream.
 					if (
 						options?.signal?.aborted ||
@@ -827,6 +928,25 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			}
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 			stream.push({ type: "start", partial: output });
+			if (prewarm) {
+				const message = (await response.json()) as BetaMessage;
+				options?.signal?.throwIfAborted();
+				if (message.stop_reason !== "max_tokens" || message.content?.length !== 0 || !message.usage) {
+					throw new Error("Unexpected Anthropic cache prewarm response");
+				}
+				output.responseId = message.id;
+				output.rawStopReason = message.stop_reason;
+				output.stopReason = "length";
+				applyInitialUsage(output.usage, message.usage);
+				calculateAnthropicCost(model, output.usage);
+				stream.push({
+					type: "done",
+					reason: output.stopReason,
+					message: output,
+				});
+				stream.end();
+				return;
+			}
 
 			// Stream state per Anthropic block index, kept off the content blocks so it never reaches partials.
 			const openBlocks = new Map<number, { contentIndex: number; arguments?: ToolCallArgumentsStream }>();
@@ -835,7 +955,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				return open === undefined ? undefined : { ...open, block: output.content[open.contentIndex]! };
 			};
 
-			for await (const event of iterateAnthropicEvents(response, options?.signal)) {
+			for await (const event of iterateAnthropicEvents(response, options)) {
 				await options?.onProviderStreamEvent?.(event, model);
 				if (event.type === "message_start") {
 					output.responseId = event.message.id;
@@ -852,15 +972,8 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					usageModel = fallbackCost ? { ...model, id: responseModel, cost: fallbackCost } : model;
 					// Capture initial token usage from message_start event
 					// This ensures we have input token counts even if the stream is aborted early
-					output.usage.input = event.message.usage.input_tokens || 0;
-					output.usage.output = event.message.usage.output_tokens || 0;
-					output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
-					output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
-					output.usage.cacheWrite1h = event.message.usage.cache_creation?.ephemeral_1h_input_tokens || 0;
-					// Anthropic doesn't provide total_tokens, compute from components
-					output.usage.totalTokens =
-						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(usageModel, output.usage);
+					applyInitialUsage(output.usage, event.message.usage);
+					calculateAnthropicCost(usageModel, output.usage);
 				} else if (event.type === "content_block_start") {
 					if (event.content_block.type === "fallback") {
 						if (output.content.length > 0) {
@@ -1005,6 +1118,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 							output.usage.cacheWrite1h = cacheCreation.ephemeral_1h_input_tokens;
 						}
 						// Anthropic reports reasoning tokens as a subset of output tokens.
+						applyResponseSpeed(output.usage, (event.usage as { speed?: unknown }).speed);
 						const thinkingTokens = event.usage.output_tokens_details?.thinking_tokens;
 						if (thinkingTokens != null) {
 							output.usage.reasoning = thinkingTokens;
@@ -1013,7 +1127,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					// Anthropic doesn't provide total_tokens, compute from components
 					output.usage.totalTokens =
 						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(usageModel, output.usage);
+					calculateAnthropicCost(usageModel, output.usage);
 					if (isOpenRouterModel(model) && event.usage) {
 						// OpenRouter adds billing fields to streamed message_delta usage at runtime,
 						// although its OpenAPI schema and the Anthropic SDK do not type those fields.
@@ -1249,13 +1363,14 @@ interface BetaFeatureFlags {
 	nativeToolChanges: boolean;
 	/** The session uses message threads. */
 	messageThreads: boolean;
+	fastMode: boolean;
 }
 
 function getBetaFeatures(
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
 	options: AnthropicOptions | undefined,
-	{ isOAuthToken, nativeToolChanges, messageThreads }: BetaFeatureFlags,
+	{ isOAuthToken, nativeToolChanges, messageThreads, fastMode }: BetaFeatureFlags,
 ): NonNullable<MessageCreateParamsStreaming["betas"]> {
 	let configuredFeatures: string | null | undefined;
 	for (const headers of [model.headers, options?.headers]) {
@@ -1281,6 +1396,7 @@ function getBetaFeatures(
 	if (
 		model.reasoning &&
 		options?.thinkingEnabled === true &&
+		!isForcedAnthropicToolChoice(options.toolChoice) &&
 		(options.interleavedThinking ?? true) &&
 		model.compat?.forceAdaptiveThinking !== true
 	) {
@@ -1292,6 +1408,7 @@ function getBetaFeatures(
 	}
 	if (nativeToolChanges) features.push(INLINE_TOOLS_BETA);
 	if (messageThreads) features.push(MESSAGE_THREADS_BETA);
+	if (fastMode && model.id === "claude-opus-5") features.push(ANTHROPIC_FAST_MODE_BETA);
 	return [...new Set(features)];
 }
 
@@ -1300,6 +1417,12 @@ interface BuildParamsFlags {
 	disablePreferredStrictTools: boolean;
 	/** The session uses message threads, so the threads beta is sent. */
 	messageThreads: boolean;
+	fastMode: boolean;
+	firstParty: boolean;
+}
+
+function isForcedAnthropicToolChoice(choice: AnthropicOptions["toolChoice"]): boolean {
+	return choice === "any" || (typeof choice === "object" && choice?.type === "tool");
 }
 
 function buildParams(
@@ -1346,10 +1469,18 @@ function buildParams(
 	const initialTools = initialSystemMessage?.toolsAdded ?? [];
 	const nativeToolChanges =
 		compat.supportsMidConvoSystemMessages && compat.supportsMidConvoToolChanges && initialTools.length > 0;
+	const forcedTool = isForcedAnthropicToolChoice(options?.toolChoice);
+	// Sonnet 5.5 accepts between_tools instead of disabled on the official API.
+	const thinkingBetweenTools =
+		!forcedTool &&
+		options?.thinkingEnabled === false &&
+		model.id === "claude-sonnet-5-5" &&
+		flags.firstParty;
 	const thinkingDisabled =
-		model.reasoning && options?.thinkingEnabled === false && model.thinkingLevelMap?.off !== null;
-	// Effort cannot change between messages while thinking is disabled, so "off" sends no effort markers.
-	const effortMessages = model.compat?.supportsMidConvoEffort === true && !thinkingDisabled;
+		model.reasoning && (forcedTool || options?.thinkingEnabled === false) && model.thinkingLevelMap?.off !== null;
+	// Neither disabled nor between_tools can change effort between messages.
+	const effortMessages =
+		model.compat?.supportsMidConvoEffort === true && !thinkingDisabled && !thinkingBetweenTools && !forcedTool;
 	const converted = convertMessages(
 		conversationMessages,
 		isOAuthToken,
@@ -1363,12 +1494,14 @@ function buildParams(
 		isOAuthToken,
 		nativeToolChanges,
 		messageThreads: flags.messageThreads,
+		fastMode: flags.fastMode,
 	});
 	const params: MessageCreateParamsStreaming = {
 		model: model.id,
 		messages: effortMessages ? insertThinkingLevelMessages(converted, activeEffort) : converted.messages,
 		max_tokens: options?.maxTokens ?? model.maxTokens,
 		stream: true,
+		...(flags.fastMode ? { speed: "fast" } : {}),
 		...(betaFeatures.length > 0 ? { betas: betaFeatures } : {}),
 	};
 
@@ -1423,10 +1556,17 @@ function buildParams(
 		}
 	}
 
-	if (thinkingDisabled) {
+	if (thinkingBetweenTools) {
+		params.thinking = { type: "between_tools" };
+	} else if (thinkingDisabled) {
 		// No effort is sent, so the model default applies. Anthropic rejects `block_binding`
 		// with disabled thinking.
 		params.thinking = { type: "disabled" };
+	} else if (forcedTool) {
+		// On adaptive-only models, omit the thinking field and use the lowest supported effort.
+		if (model.thinkingLevelMap?.off === null && model.compat?.forceAdaptiveThinking === true) {
+			params.output_config = { effort: "low" };
+		}
 	} else if (effortMessages) {
 		// Managed effort models use adaptive thinking so prefix mismatches can
 		// be dropped instead of surfacing as persistent 400 responses.
@@ -1470,7 +1610,8 @@ function buildParams(
 		if (typeof options.toolChoice === "string") {
 			params.tool_choice = { type: options.toolChoice };
 		} else {
-			params.tool_choice = options.toolChoice;
+			const { name } = options.toolChoice;
+			params.tool_choice = { type: "tool", name: isOAuthToken ? toClaudeCodeName(name) : name };
 		}
 	}
 
