@@ -210,9 +210,11 @@ describe("provider retry classification", () => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
 	});
 
-	it("keeps Antigravity individual quota reached non-retryable", () => {
-		const errorMessage =
-			"Antigravity HTTP 429: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h12m21s.";
+	it.each([
+		"Antigravity HTTP 429: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h12m21s.",
+		"Antigravity HTTP 429: Resource has been exhausted (e.g. check quota). (QUOTA_EXHAUSTED)",
+		"Antigravity HTTP 429: Your AI credits balance is too low. (INSUFFICIENT_G1_CREDITS)",
+	])("keeps Antigravity quota and credit exhaustion non-retryable: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
 	});
 

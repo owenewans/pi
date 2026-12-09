@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import { antigravityApi } from "../src/api/antigravity.lazy.ts";
-import { stream, streamSimple } from "../src/api/antigravity.ts";
+import { sanitizeAntigravitySystemPrompt, stream, streamSimple } from "../src/api/antigravity.ts";
 import { normalizeContext } from "../src/compat.ts";
+import { ANTIGRAVITY_USER_AGENT } from "../src/providers/antigravity-client.ts";
 import type { AssistantMessageEvent, Model } from "../src/types.ts";
 
 const model: Model<"antigravity"> = {
@@ -419,9 +420,10 @@ describe("Antigravity native streaming", () => {
 });
 
 it.each([
-	["gemini-3.8-flash", "high", "gemini-3.8-flash-high"],
+	["gemini-3.8-flash", "high", "gemini-3.8-flash-tiered"],
 	["gemini-3.1-pro", "high", "gemini-pro-agent"],
 	["gemini-3.1-pro", "low", "gemini-3.1-pro-low"],
+	["gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"],
 	["claude-opus-4-6", "off", "claude-opus-4-6-thinking"],
 	["gpt-oss-120b", "medium", "gpt-oss-120b-medium"],
 ] as const)("routes legacy model %s at %s without error fallback", async (id, reasoning, runtime) => {
@@ -660,4 +662,106 @@ it("uses dynamic thinkingLevelMap and compat metadata without hardcoded model ta
 	const declaration = payload.request.tools[0].functionDeclarations[0];
 	expect(declaration.parameters).toBeDefined();
 	expect(declaration.parametersJsonSchema).toBeUndefined();
+});
+
+it("sends current Antigravity CLI User-Agent and allows ANTIGRAVITY_USER_AGENT override", async () => {
+	const first = mockFetch([candidate([{ text: "ok" }], "STOP")]);
+	await stream(model, context, { apiKey, fetch: first.fetch }).result();
+	expect(new Headers(first.fetch.mock.calls[0][1]?.headers).get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
+
+	vi.stubEnv("ANTIGRAVITY_USER_AGENT", "antigravity/cli/9.9.9 (custom)");
+	try {
+		const second = mockFetch([candidate([{ text: "ok" }], "STOP")]);
+		await stream(model, context, { apiKey, fetch: second.fetch }).result();
+		expect(new Headers(second.fetch.mock.calls[0][1]?.headers).get("user-agent")).toBe(
+			"antigravity/cli/9.9.9 (custom)",
+		);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});
+
+it("sanitizes Pi prompt fingerprints and folds system prompts over 126 chars into first user turn", async () => {
+	const stockPiPrompt =
+		"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.\n\n" +
+		"<docs>\n- When asked about: codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n</docs>\n" +
+		"<tools>\n- codemode: batch tool calls\n</tools>";
+	const sanitized = sanitizeAntigravitySystemPrompt(stockPiPrompt);
+	expect(sanitized).toMatch(/^You are a coding agent helping the user with their project\./);
+	expect(sanitized).not.toContain("running inside pi");
+	expect(sanitized).not.toContain("codemode scripts and non-LLM models");
+	expect(sanitized).toContain("- codemode:");
+	expect(sanitized).toContain("docs/codemode.md");
+
+	const longContext = normalizeContext({
+		systemPrompt: stockPiPrompt,
+		messages: context.messages,
+	});
+	const folded = mockFetch([candidate([{ text: "ok" }], "STOP")]);
+	await stream(model, longContext, { apiKey, fetch: folded.fetch }).result();
+	const foldedPayload = JSON.parse(String(folded.fetch.mock.calls[0][1]?.body));
+	expect(foldedPayload.request.systemInstruction).toBeUndefined();
+	expect(foldedPayload.request.contents[0].role).toBe("user");
+	expect(foldedPayload.request.contents[0].parts[0].text).toBe(sanitized);
+	expect(foldedPayload.request.contents[0].parts[1].text).toBe("Keep this natural language unchanged.");
+
+	// Explicit ANTIGRAVITY_INLINE_SYSTEM=0 keeps wire-native systemInstruction, still sanitized.
+	vi.stubEnv("ANTIGRAVITY_INLINE_SYSTEM", "0");
+	try {
+		const native = mockFetch([candidate([{ text: "ok" }], "STOP")]);
+		await stream(model, longContext, { apiKey, fetch: native.fetch }).result();
+		const nativePayload = JSON.parse(String(native.fetch.mock.calls[0][1]?.body));
+		expect(nativePayload.request.systemInstruction.parts).toEqual([{ text: sanitized }]);
+		expect(nativePayload.request.contents[0].parts).toEqual([{ text: "Keep this natural language unchanged." }]);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});
+
+it("emits CLI thinkingLevel encoding for gemini-3.8-flash-tiered and gemini-4 tiered models", async () => {
+	const flash = mockFetch([candidate([{ text: "ok" }], "STOP")]);
+	await stream({ ...model, id: "gemini-3.8-flash" }, context, {
+		apiKey,
+		fetch: flash.fetch,
+		reasoning: "medium",
+	}).result();
+	const flashPayload = JSON.parse(String(flash.fetch.mock.calls[0][1]?.body));
+	expect(flashPayload.model).toBe("gemini-3.8-flash-tiered");
+	expect(flashPayload.request.generationConfig.thinkingConfig).toEqual({
+		includeThoughts: true,
+		thinkingLevel: "MEDIUM",
+	});
+
+	const g4 = mockFetch([candidate([{ text: "ok" }], "STOP")]);
+	await stream({ ...model, id: "gemini-4-hydrogen-tiered" }, context, {
+		apiKey,
+		fetch: g4.fetch,
+		reasoning: "xhigh",
+	}).result();
+	const g4Payload = JSON.parse(String(g4.fetch.mock.calls[0][1]?.body));
+	expect(g4Payload.request.generationConfig.thinkingConfig).toEqual({
+		includeThoughts: true,
+		thinkingLevel: 100,
+	});
+});
+
+it("preserves ErrorInfo reason codes in HTTP error diagnostics", async () => {
+	const result = await stream(model, context, {
+		apiKey,
+		fetch: async () =>
+			new Response(
+				JSON.stringify({
+					error: {
+						code: 429,
+						message: "Resource has been exhausted (e.g. check quota).",
+						details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED" }],
+					},
+				}),
+				{ status: 429 },
+			),
+	}).result();
+	expect(result.stopReason).toBe("error");
+	expect(result.errorMessage).toBe(
+		"Antigravity HTTP 429: Resource has been exhausted (e.g. check quota). (QUOTA_EXHAUSTED)",
+	);
 });

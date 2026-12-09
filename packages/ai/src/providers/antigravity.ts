@@ -47,7 +47,7 @@ function baseline(baseUrl: string): NativeModel[] {
 	}));
 }
 
-type VariantSlot = "minimal" | "low" | "medium" | "high" | "thinking" | "default";
+type VariantSlot = "minimal" | "low" | "medium" | "high" | "xhigh" | "thinking" | "default";
 
 interface ParsedVariant {
 	baseId: string;
@@ -67,8 +67,8 @@ function formatModelName(id: string): string {
 
 function parseVariant(id: string, info: Record<string, unknown>): ParsedVariant {
 	const rawDisplay = nonEmptyString(info.displayName);
-	const displayMatch = rawDisplay?.match(/^(.*?)\s*\((Extra Low|Minimal|Low|Medium|High|Thinking)\)$/i);
-	const idMatch = id.match(/^(.*?)-(extra-low|minimal|low|medium|high|thinking)$/);
+	const displayMatch = rawDisplay?.match(/^(.*?)\s*\((Extra Low|Minimal|Low|Medium|High|X-?High|Thinking)\)$/i);
+	const idMatch = id.match(/^(.*?)-(extra-low|minimal|low|medium|high|xhigh|thinking)$/);
 	const hasThinkingLevel = positive(info.thinkingLevel);
 	const shouldCollapse = Boolean(displayMatch || hasThinkingLevel);
 	const baseId = shouldCollapse && idMatch ? idMatch[1] : id;
@@ -76,9 +76,11 @@ function parseVariant(id: string, info: Record<string, unknown>): ParsedVariant 
 	const tag = idMatch?.[2] ?? displayMatch?.[2]?.toLowerCase().replace(/\s+/g, "-");
 
 	let slot: VariantSlot = "default";
-	if (info.thinkingLevel === 1) slot = "low";
+	if (tag === "xhigh" || tag === "x-high") slot = "xhigh";
+	else if (info.thinkingLevel === 1) slot = "low";
 	else if (info.thinkingLevel === 2) slot = "medium";
 	else if (info.thinkingLevel === 3) slot = "high";
+	else if (info.thinkingLevel === 4 || info.thinkingLevel === 100) slot = "xhigh";
 	else if (tag === "extra-low" || tag === "minimal") slot = "minimal";
 	else if (tag === "low") slot = "low";
 	else if (tag === "medium") slot = "medium";
@@ -151,8 +153,9 @@ function buildThinkingLevelMap(baseId: string, variants: ParsedVariant[]): Think
 	const minimal = bySlot("minimal") ?? low;
 	const medium = bySlot("medium") ?? bySlot("high") ?? low;
 	const high = bySlot("high") ?? bySlot("thinking") ?? medium;
+	const xhigh = bySlot("xhigh");
 	const off = bySlot("default") ?? low;
-	return { off, minimal, low, medium, high };
+	return { off, minimal, low, medium, high, ...(xhigh ? { xhigh } : {}) };
 }
 
 function buildCompat(variants: ParsedVariant[]): AntigravityCompat | undefined {

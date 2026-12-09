@@ -409,6 +409,48 @@ describe("Antigravity provider", () => {
 		await harness(restored).refresh({ stored: run.stored, allowNetwork: false });
 		expect(restored.getModels()).toEqual(models);
 	});
+
+	it("maps xhigh variants from display names, suffixes, and thinkingLevel 100", async () => {
+		const xhighPayload = {
+			models: {
+				"gemini-4-hydrogen-low": {
+					displayName: "Gemini 4 Hydrogen (Low)",
+					thinkingLevel: 1,
+					supportsThinking: true,
+					maxTokens: 1048576,
+					maxOutputTokens: 262144,
+				},
+				"gemini-4-hydrogen-high": {
+					displayName: "Gemini 4 Hydrogen (High)",
+					thinkingLevel: 3,
+					supportsThinking: true,
+					maxTokens: 1048576,
+					maxOutputTokens: 262144,
+				},
+				"gemini-4-hydrogen-xhigh": {
+					displayName: "Gemini 4 Hydrogen (XHigh)",
+					thinkingLevel: 100,
+					supportsThinking: true,
+					maxTokens: 1048576,
+					maxOutputTokens: 262144,
+				},
+			},
+		};
+		vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(xhighPayload));
+		const provider = antigravityProvider();
+		await harness(provider).refresh();
+		const [hydrogen] = provider.getModels();
+		expect(hydrogen.id).toBe("gemini-4-hydrogen");
+		expect(hydrogen.name).toBe("Gemini 4 Hydrogen");
+		expect(hydrogen.thinkingLevelMap).toEqual({
+			off: "gemini-4-hydrogen-low",
+			minimal: "gemini-4-hydrogen-low",
+			low: "gemini-4-hydrogen-low",
+			medium: "gemini-4-hydrogen-high",
+			high: "gemini-4-hydrogen-high",
+			xhigh: "gemini-4-hydrogen-xhigh",
+		});
+	});
 });
 
 describe("Antigravity client helpers", () => {

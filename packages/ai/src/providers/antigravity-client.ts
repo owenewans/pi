@@ -27,6 +27,8 @@
 import { getProviderEnvValue } from "../utils/provider-env.ts";
 
 export const ANTIGRAVITY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
+export const ANTIGRAVITY_USER_AGENT =
+	"antigravity/cli/1.5.24 (aidev_client; os_type=linux; arch=amd64; cl=1035940972; auth_method=consumer)";
 
 export function antigravityEndpoint(): string {
 	const raw = getProviderEnvValue("ANTIGRAVITY_BASE_URL") || ANTIGRAVITY_ENDPOINT;
@@ -37,12 +39,19 @@ export function antigravityEndpoint(): string {
 	return raw.replace(/\/+$/, "");
 }
 
+export function antigravityUserAgent(): string {
+	return (
+		getProviderEnvValue("ANTIGRAVITY_USER_AGENT")?.trim() ||
+		getProviderEnvValue("NOAGY_USER_AGENT")?.trim() ||
+		ANTIGRAVITY_USER_AGENT
+	);
+}
+
 export function antigravityHeaders(token: string): Record<string, string> {
 	return {
 		Authorization: `Bearer ${token}`,
 		"Content-Type": "application/json",
-		"User-Agent":
-			"antigravity/cli/1.4.0 (aidev_client; os_type=linux; arch=amd64; cl=982146307; auth_method=consumer)",
+		"User-Agent": antigravityUserAgent(),
 	};
 }
 

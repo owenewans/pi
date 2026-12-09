@@ -33,9 +33,11 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	// reached, sent as HTTP 429. It resets after hours, not seconds (#11537).
 	'"code"\\s*:\\s*"?1308(?![0-9])',
 
-	// Antigravity (Google CloudCode) individual quota exhaustion. Resets in hours, not transient.
+	// Antigravity (Google CloudCode) individual quota and credit exhaustion. Resets in hours, not transient.
 	"Individual quota reached",
 	"QUOTA_EXHAUSTED",
+	"INSUFFICIENT_G1_CREDITS",
+	"AI credits balance is too low",
 ]);
 
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([

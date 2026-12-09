@@ -1,5 +1,6 @@
 import type { Content, GenerateContentResponse } from "@google/genai";
 import { calculateCost } from "../models.ts";
+import { antigravityUserAgent } from "../providers/antigravity-client.ts";
 import type {
 	AntigravityRuntimeVariant,
 	AssistantMessage,
@@ -16,6 +17,7 @@ import type {
 } from "../types.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
+import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { getSystemMessageText } from "../utils/text.ts";
 import { collapseSystemMessages, getCurrentTools, getInitialSystemMessage } from "../utils/transcript.ts";
@@ -69,6 +71,68 @@ export interface AntigravityOptions extends StreamOptions {
 	reasoning?: ThinkingLevel | "off";
 }
 
+/**
+ * Largest `systemInstruction` budget consumer Antigravity endpoints accept
+ * before returning a bare 429 RESOURCE_EXHAUSTED (126 passes, 127+ fails
+ * regardless of wording or part splitting, while the same text inside
+ * `contents` is accepted at any length).
+ */
+const SYSTEM_INSTRUCTION_PART_LIMIT = 126;
+
+const NEUTRAL_OPENER = "You are a coding agent helping the user with their project.";
+
+/**
+ * Neutralize Pi and Pi-Bolt system prompt fingerprints that trigger false
+ * bare 429 RESOURCE_EXHAUSTED responses from the Antigravity consumer gateway
+ * when wire-native `systemInstruction` is sent.
+ */
+export function sanitizeAntigravitySystemPrompt(text: string): string {
+	return text
+		.replace(
+			/^You are a coding assistant running inside [^.]*\.\s*Help users inspect files, run commands, and modify code\./i,
+			NEUTRAL_OPENER,
+		)
+		.replace(
+			/running inside pi-bolt,\s*a build of pi\s*\(a coding agent harness\)\s*compiled ahead of time/gi,
+			"running inside your development environment",
+		)
+		.replace(
+			/inside pi-bolt,\s*a build of pi\s*\(a coding agent harness\)\s*compiled ahead of time/gi,
+			"inside your development environment",
+		)
+		.replace(/running inside pi(?:-bolt)?,\s*a coding agent harness/gi, "running inside your development environment")
+		.replace(/inside pi(?:-bolt)?,\s*a coding agent harness/gi, "inside your development environment")
+		.replace(
+			/(coding assistant )running inside pi(?:-bolt)?(?=[.,!?;:\s]|$)(?!\.\w)/gi,
+			"$1running inside your development environment",
+		)
+		.replace(/(coding agent )inside pi(?:-bolt)?(?=[.,!?;:\s]|$)(?!\.\w)/gi, "$1inside your development environment")
+		.replace(/\bpractical,\s*and tool-aware\./gi, "practical, and tool aware.")
+		.replace(/codemode scripts and non-LLM models/gi, "codemode scripts (docs/codemode.md), non-LLM models");
+}
+
+type InlineSystemPreference = "on" | "off" | "auto";
+
+function inlineSystemPreference(): InlineSystemPreference {
+	const raw = (getProviderEnvValue("ANTIGRAVITY_INLINE_SYSTEM") || getProviderEnvValue("NOAGY_INLINE_SYSTEM"))
+		?.trim()
+		.toLowerCase();
+	if (raw === "1" || raw === "true" || raw === "on") return "on";
+	if (raw === "0" || raw === "false" || raw === "off") return "off";
+	const guard = (getProviderEnvValue("ANTIGRAVITY_PROMPT_GUARD") || getProviderEnvValue("NOAGY_PROMPT_GUARD"))
+		?.trim()
+		.toLowerCase();
+	if (!raw && guard === "off") return "off";
+	return "auto";
+}
+
+export function shouldInlineAntigravitySystem(systemText: string): boolean {
+	const preference = inlineSystemPreference();
+	if (preference === "on") return true;
+	if (preference === "off") return false;
+	return systemText.length > SYSTEM_INSTRUCTION_PART_LIMIT;
+}
+
 export function resolveAntigravityModel(
 	modelOrId: Model<"antigravity"> | string,
 	effort: AntigravityOptions["reasoning"],
@@ -77,16 +141,20 @@ export function resolveAntigravityModel(
 		const level = effort ?? "low";
 		const mapped =
 			modelOrId.thinkingLevelMap[level] ??
-			(level === "xhigh" || level === "max"
-				? modelOrId.thinkingLevelMap.high
-				: level === "minimal" || level === "off"
-					? modelOrId.thinkingLevelMap.low
-					: undefined);
+			(level === "max"
+				? (modelOrId.thinkingLevelMap.xhigh ?? modelOrId.thinkingLevelMap.high)
+				: level === "xhigh"
+					? modelOrId.thinkingLevelMap.high
+					: level === "minimal" || level === "off"
+						? modelOrId.thinkingLevelMap.low
+						: undefined);
 		if (typeof mapped === "string" && mapped) return mapped;
 	}
 	const id = typeof modelOrId === "string" ? modelOrId : modelOrId.id;
-	const high = effort === "high" || effort === "xhigh" || effort === "max";
-	if (/^gemini-3\.[678]-flash$/.test(id)) return `${id}-${high ? "high" : effort === "medium" ? "medium" : "low"}`;
+	const xhigh = effort === "xhigh" || effort === "max";
+	const high = effort === "high" || xhigh;
+	if (id === "gemini-3.8-flash") return "gemini-3.8-flash-tiered";
+	if (/^gemini-3\.[67]-flash$/.test(id)) return `${id}-${high ? "high" : effort === "medium" ? "medium" : "low"}`;
 	if (id === "gemini-3.5-flash")
 		return high
 			? "gemini-3-flash-agent"
@@ -94,12 +162,20 @@ export function resolveAntigravityModel(
 				? "gemini-3.5-flash-low"
 				: "gemini-3.5-flash-extra-low";
 	if (id === "gemini-3.1-pro") return high ? "gemini-pro-agent" : "gemini-3.1-pro-low";
+	if (id === "gemini-4-neon" || id === "gemini-4-hydrogen")
+		return `${id}-${xhigh ? "xhigh" : effort === "high" ? "high" : effort === "medium" ? "medium" : "low"}`;
+	if (id === "gemini-4-argon" || id === "claude-opus-5-5" || id === "claude-sonnet-5-5")
+		return `${id}-${high ? "high" : effort === "medium" ? "medium" : "low"}`;
 	if (id === "claude-opus-4-6") return "claude-opus-4-6-thinking";
 	if (id === "gpt-oss-120b") return "gpt-oss-120b-medium";
 	return id;
 }
 
-function antigravityContents(model: Model<"antigravity">, context: TranscriptContext): Content[] {
+function antigravityContents(
+	model: Model<"antigravity">,
+	context: TranscriptContext,
+	needsContiguousToolResponses: boolean,
+): { contents: Content[]; injectedPlaceholder: boolean } {
 	const omitted = new Set<string>();
 	const gemini3 = /^gemini-[3-9]/.test(model.id) || model.id === "gemini-pro-agent";
 	const signature = (value: string | undefined) => !!value && /^[A-Za-z0-9+/]+={0,2}$/.test(value);
@@ -148,10 +224,43 @@ function antigravityContents(model: Model<"antigravity">, context: TranscriptCon
 		if (previous && previous.role === content.role) previous.parts!.push(...(content.parts ?? []));
 		else merged.push({ ...content, parts: [...(content.parts ?? [])] });
 	}
+	if (needsContiguousToolResponses) {
+		for (let index = 0; index < merged.length - 1; index += 1) {
+			const turn = merged[index];
+			if (turn?.role !== "model") continue;
+			const calls = (turn.parts ?? []).filter((part) => Boolean(part.functionCall));
+			if (!calls.length) continue;
+			let nextTurn = merged[index + 1];
+			if (!nextTurn || nextTurn.role !== "user") {
+				nextTurn = { role: "user", parts: [] };
+				merged.splice(index + 1, 0, nextTurn);
+			}
+			const nextParts = nextTurn.parts ?? [];
+			const responses = nextParts.filter((part) => Boolean(part.functionResponse));
+			const nonResponses = nextParts.filter((part) => !part.functionResponse);
+			const existingIds = new Set(responses.map((part) => part.functionResponse?.id).filter(Boolean));
+			for (const callPart of calls) {
+				const callId = callPart.functionCall?.id;
+				if (callId && !existingIds.has(callId)) {
+					responses.push({
+						functionResponse: {
+							name: callPart.functionCall?.name || "",
+							id: callId,
+							response: { error: "Tool execution was interrupted before a result was recorded." },
+						},
+					});
+					existingIds.add(callId);
+				}
+			}
+			nextTurn.parts = [...responses, ...nonResponses];
+		}
+	}
 	if (merged[0]?.role === "model")
 		merged.unshift({ role: "user", parts: [{ text: "Continue the authorized task using the following context." }] });
+	let injectedPlaceholder = false;
 	if (!merged.some((content) => content.role === "user" && content.parts?.some((part) => part.text?.trim()))) {
 		merged.unshift({ role: "user", parts: [{ text: "Apply the active instructions to the provided content." }] });
+		injectedPlaceholder = true;
 	}
 	const last = merged.at(-1);
 	if (last?.role === "model") {
@@ -167,7 +276,7 @@ function antigravityContents(model: Model<"antigravity">, context: TranscriptCon
 		const prompt = merged.shift()!;
 		merged[0].parts!.unshift(...(prompt.parts ?? []));
 	}
-	return merged;
+	return { contents: merged, injectedPlaceholder };
 }
 
 async function stableUuid(seed: string): Promise<string> {
@@ -208,6 +317,17 @@ async function sessionMetadata(context: TranscriptContext, explicit?: string) {
 function thinkingConfig(id: string, effort: AntigravityOptions["reasoning"], variant?: AntigravityRuntimeVariant) {
 	const enabled = !!effort && effort !== "off";
 	if (!enabled) return id.startsWith("gemini-4") ? undefined : { includeThoughts: false, thinkingBudget: 0 };
+	if (id.endsWith("-tiered") && id.startsWith("gemini-")) {
+		const thinkingLevel =
+			(effort === "xhigh" || effort === "max") && id.startsWith("gemini-4")
+				? 100
+				: effort === "high" || effort === "xhigh" || effort === "max"
+					? "HIGH"
+					: effort === "medium"
+						? "MEDIUM"
+						: "LOW";
+		return { includeThoughts: true, thinkingLevel };
+	}
 	if (typeof variant?.thinkingBudget === "number" && variant.thinkingBudget > 0) {
 		return { includeThoughts: true, thinkingBudget: variant.thinkingBudget };
 	}
@@ -226,8 +346,34 @@ function thinkingConfig(id: string, effort: AntigravityOptions["reasoning"], var
 }
 
 const modelEnums: Record<string, string> = {
+	// Gemini 4 Neon
+	"gemini-4-neon": "MODEL_PLACEHOLDER_M534",
+	"gemini-4-neon-high": "MODEL_PLACEHOLDER_M532",
+	"gemini-4-neon-xhigh": "MODEL_PLACEHOLDER_M535",
+	"gemini-4-neon-medium": "MODEL_PLACEHOLDER_M533",
+	"gemini-4-neon-low": "MODEL_PLACEHOLDER_M534",
+	// Gemini 4 Argon
+	"gemini-4-argon": "MODEL_PLACEHOLDER_M419",
+	"gemini-4-argon-high": "MODEL_PLACEHOLDER_M417",
+	"gemini-4-argon-medium": "MODEL_PLACEHOLDER_M418",
+	"gemini-4-argon-low": "MODEL_PLACEHOLDER_M419",
+	// Gemini 4 Hydrogen
+	"gemini-4-hydrogen": "MODEL_PLACEHOLDER_M527",
+	"gemini-4-hydrogen-high": "MODEL_PLACEHOLDER_M525",
+	"gemini-4-hydrogen-xhigh": "MODEL_PLACEHOLDER_M528",
+	"gemini-4-hydrogen-medium": "MODEL_PLACEHOLDER_M526",
+	"gemini-4-hydrogen-low": "MODEL_PLACEHOLDER_M527",
+	// Claude 5.5
+	"claude-opus-5-5": "MODEL_PLACEHOLDER_M400",
+	"claude-opus-5-5-low": "MODEL_PLACEHOLDER_M400",
+	"claude-opus-5-5-medium": "MODEL_PLACEHOLDER_M401",
+	"claude-opus-5-5-high": "MODEL_PLACEHOLDER_M402",
+	"claude-sonnet-5-5": "MODEL_PLACEHOLDER_M403",
+	"claude-sonnet-5-5-low": "MODEL_PLACEHOLDER_M403",
+	"claude-sonnet-5-5-medium": "MODEL_PLACEHOLDER_M404",
+	"claude-sonnet-5-5-high": "MODEL_PLACEHOLDER_M405",
 	// Gemini 3.8 Flash
-	"gemini-3.8-flash": "MODEL_PLACEHOLDER_M318",
+	"gemini-3.8-flash": "MODEL_PLACEHOLDER_M322",
 	"gemini-3.8-flash-high": "MODEL_PLACEHOLDER_M318",
 	"gemini-3.8-flash-medium": "MODEL_PLACEHOLDER_M319",
 	"gemini-3.8-flash-low": "MODEL_PLACEHOLDER_M320",
@@ -346,7 +492,6 @@ async function buildPayload(
 	options: AntigravityOptions,
 ) {
 	const normalized = collapseSystemMessages(context);
-	const contents = antigravityContents(model, normalized);
 	const runtimeId = resolveAntigravityModel(model, options.reasoning);
 	const variant = model.compat?.variants?.[runtimeId];
 	const apiProvider = variant?.apiProvider ?? model.compat?.apiProvider;
@@ -354,13 +499,16 @@ async function buildPayload(
 	const isClaude =
 		modelProvider === "MODEL_PROVIDER_ANTHROPIC" ||
 		apiProvider === "API_PROVIDER_ANTHROPIC_VERTEX" ||
-		model.id.startsWith("claude-");
+		model.id.startsWith("claude-") ||
+		runtimeId.startsWith("claude-");
 	const isGemini =
 		modelProvider === "MODEL_PROVIDER_GOOGLE" ||
 		apiProvider === "API_PROVIDER_GOOGLE_GEMINI" ||
-		model.id.startsWith("gemini-");
-	const tools = getCurrentTools(normalized.messages);
+		model.id.startsWith("gemini-") ||
+		runtimeId.startsWith("gemini-");
 	const legacy = !isGemini;
+	const { contents, injectedPlaceholder } = antigravityContents(model, normalized, legacy);
+	const tools = getCurrentTools(normalized.messages);
 	const strict = supportsGoogleStrictToolSampling(model);
 	const declarations = convertTools(tools, false, strict);
 	if (legacy)
@@ -369,15 +517,28 @@ async function buildPayload(
 			delete declaration.parametersJsonSchema;
 		}
 	const system = getInitialSystemMessage(normalized.messages);
-	const systemText = system ? sanitizeSurrogates(getSystemMessageText(system)) : "";
+	const rawSystemText = system ? sanitizeSurrogates(getSystemMessageText(system)) : "";
+	const systemText = rawSystemText ? sanitizeAntigravitySystemPrompt(rawSystemText) : "";
+	const inlineSystem = Boolean(systemText) && shouldInlineAntigravitySystem(systemText);
+	if (inlineSystem) {
+		const first = contents[0];
+		if (first && first.role === "user") {
+			const rest = injectedPlaceholder ? (first.parts ?? []).slice(1) : (first.parts ?? []);
+			first.parts = [{ text: systemText }, ...rest];
+		} else {
+			contents.unshift({ role: "user", parts: [{ text: systemText }] });
+		}
+	}
 	const { conversationId, trajectoryId, sessionId } = await sessionMetadata(context, options.sessionId);
 	const step = Math.max(1, contents.length);
 	const requestIndex = context.messages.filter(
 		(message) => message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted",
 	).length;
 	const labels: Record<string, string> = {
+		cascade_id: conversationId,
 		last_step_index: String(Math.max(0, contents.length - 1)),
 		request_id: `${trajectoryId}-${requestIndex}`,
+		root_cascade_id: conversationId,
 		trajectory_id: trajectoryId,
 		used_claude: String(isClaude),
 		used_claude_conservative: String(isClaude),
@@ -397,9 +558,10 @@ async function buildPayload(
 			contents,
 			sessionId,
 			labels,
-			...(systemText && {
-				systemInstruction: { role: "user", parts: [{ text: systemText }] },
-			}),
+			...(systemText &&
+				!inlineSystem && {
+					systemInstruction: { role: "user", parts: [{ text: systemText }] },
+				}),
 			...(declarations && { tools: declarations }),
 			...(mode && { toolConfig: { functionCallingConfig: { mode } } }),
 			generationConfig: {
@@ -517,8 +679,7 @@ export const stream: StreamFunction<"antigravity", AntigravityOptions> = (model,
 					Authorization: `Bearer ${credentials.token}`,
 					"Content-Type": "application/json",
 					Accept: "text/event-stream",
-					"User-Agent":
-						"antigravity/cli/1.4.0 (aidev_client; os_type=linux; arch=amd64; cl=982146307; auth_method=consumer)",
+					"User-Agent": antigravityUserAgent(),
 				},
 				model.headers,
 				options.headers,
@@ -550,8 +711,19 @@ export const stream: StreamFunction<"antigravity", AntigravityOptions> = (model,
 				}
 				let detail = text.trim();
 				try {
-					const parsed = JSON.parse(detail) as { error?: { message?: string } };
-					if (parsed?.error?.message) detail = parsed.error.message;
+					const parsed = JSON.parse(detail) as {
+						error?: {
+							message?: string;
+							details?: Array<{ reason?: unknown }>;
+						};
+					};
+					if (parsed?.error?.message) {
+						detail = parsed.error.message;
+						const reasons = (parsed.error.details ?? [])
+							.map((entry) => (typeof entry?.reason === "string" ? entry.reason.trim() : ""))
+							.filter((reason) => reason && !detail.includes(reason));
+						if (reasons.length) detail = `${detail} (${[...new Set(reasons)].join(", ")})`;
+					}
 				} catch {}
 				throw new Error(`Antigravity HTTP ${response.status}: ${detail}`);
 			}
